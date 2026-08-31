@@ -1,0 +1,1811 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>AI_RC — dashboard</title>
+<!--
+  AI_RC — page du dashboard temps reel.   CDC EF-701 a EF-710, EF-951 a EF-955.
+
+  CE QUE CE FICHIER EST
+  ---------------------
+  Un PRESENTATEUR. Il ne calcule aucune grandeur physique, il ne comble aucun
+  trou, il n'extrapole rien. Tout ce qui est affiche vient de /etat, produit par
+  serveur.py, qui le produit lui-meme du codec C commun. Les seuls calculs faits
+  ici sont des calculs de PIXELS (projection d'affichage, couleurs, echelles).
+
+  REGLES QUI GOUVERNENT CHAQUE LIGNE
+  ----------------------------------
+  ENF-306  Aucune substitution silencieuse. Une valeur absente s'affiche « — »
+           avec sa raison. Une valeur perimee s'affiche BARREE et marquee, jamais
+           comme courante. Jamais la derniere valeur connue presentee comme
+           actuelle.
+  EF-613   Chaque grandeur derivee arrive avec validite + raisons : les deux sont
+           affichees, la validite pilote le style.
+  EF-702   Chaque alerte affiche message + cause mesuree + action suggeree. Une
+           alerte du serveur les porte deja ; les rares alertes fabriquees ici
+           (perte du serveur) les portent aussi, sinon elles ne sont pas emises.
+  EF-704   Master warning / master caution en haut, liste detaillee dessous.
+  EF-705   Toute alerte est acquittable (POST /acquitter).
+  EF-706   WARNING = son CONTINU, CAUTION = son UNIQUE. WebAudio, aucun fichier.
+  EF-708   Attente longue : la page ne scrute pas, elle est reveillee par la
+           donnee. La latence mesuree est affichee, pas promise.
+  EF-709   Vitesse, armement, log, fix, lien et alertes sont HORS des onglets :
+           changer d'onglet ne les cache jamais.
+  EF-710   Profil touring : le delta-time prend la place dominante.
+  EF-954   Les grandeurs experimentales ont leur ONGLET, leur couleur, leurs
+           hachures et leur prefixe exp_. Elles ne sont dessinees sur AUCUN des
+           graphiques etablis (trajectoire, g-g) — voir dessinerGG().
+
+  AUTONOMIE
+  ---------
+  Zero ressource externe : pas de police web, pas de CDN, pas d'image. Ce fichier
+  s'ouvre au bord d'une piste sans reseau. Tout est inline, y compris les sons,
+  qui sont synthetises (WebAudio) et non joues depuis un fichier.
+-->
+<style>
+/* ------------------------------------------------------------------ *
+ *  Palette. Theme sombre assume : la page est lue en plein soleil sur *
+ *  un portable, le contraste prime sur l'elegance.                    *
+ * ------------------------------------------------------------------ */
+:root{
+  --fond:#080a0d;
+  --panneau:#11151b;
+  --panneau2:#161b23;
+  --bord:#28303b;
+  --texte:#eef3f9;
+  --texte2:#9aa9bb;
+  --texte3:#6b7a8d;
+  --ok:#2fd67f;
+  --advisory:#4aa8ff;
+  --caution:#ffb000;
+  --warning:#ff3f30;
+  --exp:#b06cff;
+  --ombre:0 2px 10px rgba(0,0,0,.55);
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{
+  margin:0; background:var(--fond); color:var(--texte);
+  font-family:"DejaVu Sans","Liberation Sans",Verdana,Tahoma,Arial,sans-serif;
+  font-size:16px; line-height:1.25;
+  display:flex; flex-direction:column; overflow:hidden;
+  -webkit-font-smoothing:antialiased;
+}
+.nombre{font-variant-numeric:tabular-nums; font-feature-settings:"tnum" 1}
+
+/* ---------------- bandeau haut : alertes ---------------- */
+header{flex:0 0 auto; border-bottom:2px solid var(--bord); background:#0c0f14}
+#rang-master{display:flex; align-items:stretch; gap:8px; padding:8px 10px}
+.master{
+  flex:0 0 auto; min-width:190px; text-align:center; padding:10px 14px;
+  border-radius:8px; border:3px solid #2a323d; background:#12161d;
+  color:#4a5563; font-weight:800; font-size:26px; letter-spacing:1px;
+  display:flex; flex-direction:column; justify-content:center;
+}
+.master.actif{color:#120c0c}
+#master-warning.actif{background:var(--warning); border-color:#ff8d84; color:#1a0603}
+#master-caution.actif{background:var(--caution); border-color:#ffd47a; color:#1a1200}
+/* Seul le master warning NON acquitte clignote. Rien d'autre ne clignote sur
+   cette page : un ecran qui crie en permanence n'est plus lu. */
+#master-warning.actif.clignote{animation:pulseW .7s steps(1,end) infinite}
+@keyframes pulseW{50%{background:#5c0f09; color:#ff9b92; border-color:#7a1a12}}
+#master-sous{font-size:13px; font-weight:600; letter-spacing:0; opacity:.85}
+
+#actions{display:flex; flex-direction:column; gap:6px; margin-left:auto}
+button{
+  font-family:inherit; font-size:15px; font-weight:700; letter-spacing:.5px;
+  color:var(--texte); background:#1b2029; border:2px solid var(--bord);
+  border-radius:7px; padding:9px 14px; cursor:pointer;
+}
+button:hover{background:#232a35}
+button:active{transform:translateY(1px)}
+#btn-son.non-arme{border-color:var(--caution); color:var(--caution)}
+#btn-son.non-arme.urgent{animation:pulseS .6s steps(1,end) infinite}
+@keyframes pulseS{50%{background:var(--caution); color:#1a1200}}
+#btn-son.arme{border-color:var(--ok); color:var(--ok)}
+
+#liste-alertes{
+  max-height:31vh; overflow-y:auto; padding:0 10px 8px;
+  display:flex; flex-direction:column; gap:6px;
+}
+.alerte{
+  display:grid; grid-template-columns:130px 1fr auto; gap:10px; align-items:start;
+  border-left:8px solid var(--texte3); background:var(--panneau);
+  border-radius:6px; padding:8px 10px;
+}
+.alerte .niv{font-weight:800; font-size:15px; letter-spacing:1px; padding-top:2px}
+.alerte .msg{font-size:21px; font-weight:800; letter-spacing:.5px}
+.alerte .cause,.alerte .action{font-size:15px; color:var(--texte2); margin-top:2px}
+.alerte .etiq{color:var(--texte3); font-weight:700; margin-right:6px}
+.alerte .action{color:#cfe0f2}
+.alerte .meta{font-size:13px; color:var(--texte3); text-align:right; white-space:nowrap}
+.alerte.WARNING{border-left-color:var(--warning)} .alerte.WARNING .niv{color:var(--warning)}
+.alerte.CAUTION{border-left-color:var(--caution)} .alerte.CAUTION .niv{color:var(--caution)}
+.alerte.ADVISORY{border-left-color:var(--advisory)} .alerte.ADVISORY .niv{color:var(--advisory)}
+.alerte.STATUS{border-left-color:var(--texte3)} .alerte.STATUS .niv{color:var(--texte3)}
+.alerte.ADVISORY,.alerte.STATUS{padding:5px 10px}
+.alerte.ADVISORY .msg,.alerte.STATUS .msg{font-size:16px}
+.alerte.acq{opacity:.5}
+.alerte button{font-size:13px; padding:6px 10px}
+#aucune-alerte{padding:6px 10px 10px; color:var(--ok); font-size:16px; font-weight:700}
+
+/* ---------------- corps ---------------- */
+main{
+  flex:1 1 auto; min-height:0; display:grid; gap:8px; padding:8px;
+  grid-template-columns:1fr minmax(330px,0.92fr) 1fr;
+}
+.panneau{
+  background:var(--panneau); border:1px solid var(--bord); border-radius:9px;
+  display:flex; flex-direction:column; min-height:0; min-width:0; position:relative;
+}
+.titre{
+  flex:0 0 auto; padding:7px 11px; font-size:14px; font-weight:800; letter-spacing:1.4px;
+  color:var(--texte2); border-bottom:1px solid var(--bord);
+  display:flex; justify-content:space-between; gap:8px; align-items:center;
+}
+.corps{flex:1 1 auto; min-height:0; overflow:auto; padding:9px 11px}
+/* Les canvas sont empiles : celui du fond porte la trace dessinee de facon
+   INCREMENTALE, celui du dessus porte ce qui change a chaque image (marqueur
+   courant, legende). Sans cette separation, effacer la legende effacerait
+   definitivement le morceau de trace situe dessous. */
+.corps.sans-marge{padding:0; position:relative; overflow:hidden}
+canvas{display:block; position:absolute; left:0; top:0; width:100%; height:100%}
+
+/* onglets */
+#onglets{display:flex; gap:5px; padding:0 8px 6px; flex:0 0 auto}
+.onglet{
+  font-size:14px; font-weight:800; letter-spacing:1px; padding:7px 13px;
+  border:2px solid var(--bord); border-radius:7px; background:#141920; color:var(--texte2);
+  cursor:pointer;
+}
+.onglet.actif{background:#20293a; color:var(--texte); border-color:#4a5a72}
+.onglet.exp{border-color:#4a2d70; color:var(--exp)}
+.onglet.exp.actif{background:#2a1a42; border-color:var(--exp)}
+
+/* ---------------- colonne centrale ---------------- */
+#col-centre{display:flex; flex-direction:column; gap:8px; min-height:0}
+/* Le bloc dominant est en quatre bandes : etiquette+validite, valeur, raisons,
+   jauge. La valeur seule est elastique. C'est ce qui garantit que la RAISON
+   d'une validite degradee reste visible quel que soit le format d'ecran : une
+   valeur barree sans sa raison n'apprend rien au pilote. */
+#bloc-dominant{
+  flex:1 1 auto; display:flex; flex-direction:column;
+  padding:6px 10px 8px; position:relative; overflow:hidden; min-height:0;
+}
+#dom-haut{
+  flex:0 0 auto; display:flex; align-items:center; justify-content:space-between;
+  gap:8px; flex-wrap:wrap;
+}
+#dom-etiquette{font-size:14px; font-weight:800; letter-spacing:2.2px; color:var(--texte2)}
+#dom-milieu{
+  flex:1 1 auto; min-height:0; display:flex; align-items:center;
+  justify-content:center; gap:10px;
+}
+#dom-valeur{
+  font-size:clamp(40px,min(12.5vw,19vh),200px); font-weight:800; line-height:.9;
+  letter-spacing:-2px;
+}
+#dom-unite{font-size:24px; font-weight:700; color:var(--texte2); letter-spacing:2px}
+#dom-chips{display:flex; flex-wrap:wrap; gap:6px; justify-content:flex-end}
+#dom-raisons{
+  flex:0 0 auto; font-size:14px; color:var(--texte2); text-align:center;
+  max-height:3.2em; overflow:auto;
+}
+#jauge{
+  width:100%; height:14px; background:#0a0d11; border:1px solid var(--bord);
+  border-radius:9px; margin-top:6px; overflow:hidden; flex:0 0 auto;
+}
+#jauge-plein{height:100%; width:0; background:var(--ok); transition:width .09s linear}
+#jauge-echelle{
+  width:100%; display:flex; justify-content:space-between; flex:0 0 auto;
+  font-size:12px; color:var(--texte3); margin-top:2px;
+}
+#bloc-second{flex:0 0 auto; padding:8px 11px}
+#sec-ligne{display:flex; align-items:baseline; gap:10px; flex-wrap:wrap}
+#sec-etiquette{font-size:14px; font-weight:800; letter-spacing:1.6px; color:var(--texte2)}
+#sec-valeur{font-size:38px; font-weight:800; line-height:1}
+#sec-unite{font-size:17px; color:var(--texte2); font-weight:700}
+#sec-detail{font-size:13px; color:var(--texte3); margin-top:3px}
+#grille-vit{
+  display:grid; grid-template-columns:repeat(4,1fr); gap:6px; padding:8px 11px; flex:0 0 auto;
+}
+.mini{background:var(--panneau2); border:1px solid var(--bord); border-radius:6px; padding:5px 7px}
+.mini .e{font-size:11px; letter-spacing:.9px; color:var(--texte3); font-weight:700}
+.mini .v{font-size:19px; font-weight:800; margin-top:1px}
+
+/* chips de validite */
+.chip{
+  font-size:13px; font-weight:800; letter-spacing:1px; padding:3px 9px;
+  border-radius:20px; border:2px solid var(--texte3); color:var(--texte3);
+}
+.chip.valide{border-color:var(--ok); color:var(--ok)}
+.chip.degrade{border-color:var(--caution); color:var(--caution)}
+.chip.perime{border-color:var(--warning); color:var(--warning); background:#31090699}
+.chip.invalide{border-color:var(--warning); color:#fff; background:var(--warning)}
+.chip.indisponible{border-color:var(--texte3); color:var(--texte3)}
+.chip.drapeau{border-color:var(--caution); color:var(--caution); font-size:12px}
+.chip.exp{border-color:var(--exp); color:var(--exp)}
+/* estimation — CDC EF-613. Une valeur ESTIMEE (saisie de configuration a
+   incertitude declaree, ex. la masse tant qu'elle n'est pas pesee) n'est PAS
+   un defaut de validite : elle est disponible et exploitable, juste moins
+   sure. La confondre avec .chip.indisponible/.degrade/.invalide mentirait
+   dans les deux sens. Le contrat de cette page reserve la COULEUR a la
+   validite (voir .chip.valide et suivants) : ce marqueur n'utilise donc
+   AUCUNE des couleurs de validite, seulement un cadre en tirets/pointilles
+   sur la teinte neutre du texte secondaire — une dimension orthogonale,
+   rendue par la FORME, pas par la couleur. */
+.chip.estimee{border-style:dashed; border-color:var(--texte2); color:var(--texte2); font-style:italic}
+.chip.inconnue{border-style:dotted; border-color:var(--texte3); color:var(--texte3); font-style:italic}
+
+/* valeur non courante : jamais presentee comme actuelle */
+.v-degrade{color:var(--caution)}
+.v-perime{color:#8d6d6a; text-decoration:line-through; text-decoration-thickness:.06em}
+.v-invalide,.v-indisponible{color:var(--texte3)}
+.hachure::after{
+  content:""; position:absolute; inset:0; pointer-events:none; border-radius:9px;
+  background:repeating-linear-gradient(45deg,rgba(255,63,48,.11) 0 14px,rgba(0,0,0,0) 14px 28px);
+}
+
+/* ---------------- bandeau bas ---------------- */
+footer{
+  flex:0 0 auto; border-top:2px solid var(--bord); background:#0c0f14;
+  display:grid; grid-template-columns:repeat(9,1fr); gap:1px;
+}
+.case{padding:6px 9px; border-right:1px solid #1b212a; min-width:0}
+.case:last-child{border-right:none}
+.case .e{font-size:11px; letter-spacing:1.1px; color:var(--texte3); font-weight:700}
+.case .v{font-size:22px; font-weight:800; margin-top:1px; white-space:nowrap;
+         overflow:hidden; text-overflow:ellipsis}
+.case .s{font-size:12px; color:var(--texte2); margin-top:1px; white-space:nowrap;
+         overflow:hidden; text-overflow:ellipsis}
+.case.alerte-c .v{color:var(--caution)}
+.case.alerte-w .v{color:var(--warning)}
+.case.ok .v{color:var(--ok)}
+
+/* ---------------- tableaux des onglets ---------------- */
+table{border-collapse:collapse; width:100%; font-size:14px}
+th,td{text-align:left; padding:4px 7px; border-bottom:1px solid #1e242d; vertical-align:top}
+th{color:var(--texte3); font-size:12px; letter-spacing:.8px; font-weight:700}
+td.n{font-variant-numeric:tabular-nums; white-space:nowrap}
+.paire{display:flex; justify-content:space-between; gap:10px; padding:3px 0;
+       border-bottom:1px solid #1a1f27; font-size:15px}
+.paire .c{color:var(--texte2)} .paire .d{font-weight:700; text-align:right}
+.paire .d.n{font-variant-numeric:tabular-nums}
+h3{font-size:13px; letter-spacing:1.4px; color:var(--texte2); margin:12px 0 5px; font-weight:800}
+h3:first-child{margin-top:0}
+.note{font-size:13px; color:var(--texte3); margin-top:6px; line-height:1.35}
+.avert{
+  border-left:5px solid var(--caution); background:#20180a; padding:7px 10px;
+  border-radius:5px; font-size:14px; margin:5px 0; color:#ffd9a0;
+}
+
+/* compartiment experimental — marquage visuel non negociable (EF-954) */
+.zone-exp{border-color:var(--exp) !important}
+.zone-exp .titre{color:var(--exp); border-bottom-color:#4a2d70}
+.zone-exp .corps{
+  background:repeating-linear-gradient(135deg,rgba(176,108,255,.07) 0 12px,rgba(0,0,0,0) 12px 24px);
+}
+.bandeau-exp{
+  border:2px solid var(--exp); background:#1c1030; color:#e0ccff;
+  border-radius:6px; padding:8px 10px; font-size:14px; font-weight:600; margin-bottom:8px;
+}
+.cle-exp{color:var(--exp); font-weight:800}
+
+/* ---------------- perte du serveur ---------------- */
+#bandeau-hors-ligne{
+  display:none; flex:0 0 auto; background:var(--warning); color:#1a0503;
+  font-size:19px; font-weight:800; letter-spacing:.8px; padding:8px 12px; text-align:center;
+}
+body.hors-ligne #bandeau-hors-ligne{display:block}
+/* Tout ce qui est mesure devient explicitement non courant. On ne masque pas :
+   masquer effacerait le contexte. On barre : la valeur reste lisible, mais
+   personne ne peut la confondre avec une mesure de l'instant. */
+body.hors-ligne main,body.hors-ligne footer{filter:grayscale(.85) brightness(.62)}
+body.hors-ligne main::after{
+  content:""; position:absolute; inset:0; pointer-events:none;
+  background:repeating-linear-gradient(45deg,rgba(255,63,48,.10) 0 18px,rgba(0,0,0,0) 18px 36px);
+}
+main{position:relative}
+
+#aide{font-size:12px; color:var(--texte3); padding:3px 10px 6px}
+@media (max-width:1180px){
+  main{grid-template-columns:1fr; grid-auto-rows:minmax(180px,auto); overflow:auto}
+  #col-centre{order:-1}
+  footer{grid-template-columns:repeat(5,1fr)}
+}
+</style>
+</head>
+<body>
+
+<div id="bandeau-hors-ligne">
+  SERVEUR INJOIGNABLE — <span id="hl-detail" class="nombre"></span> ·
+  AUCUNE VALEUR AFFICHEE N'EST COURANTE
+</div>
+
+<header>
+  <div id="rang-master">
+    <div class="master" id="master-warning">WARNING<div id="mw-sous" class="nombre" style="font-size:13px;font-weight:600;letter-spacing:0"></div></div>
+    <div class="master" id="master-caution">CAUTION<div id="mc-sous" class="nombre" style="font-size:13px;font-weight:600;letter-spacing:0"></div></div>
+    <div id="actions">
+      <button id="btn-acq" title="Acquitte toutes les alertes actives (touche A)">ACQUITTER TOUT — A</button>
+      <button id="btn-son" class="non-arme" title="Le navigateur exige un clic avant d'autoriser le son (touche S)">SON NON ARME — CLIQUER</button>
+    </div>
+  </div>
+  <div id="liste-alertes"></div>
+  <div id="aucune-alerte" hidden>AUCUNE ALERTE ACTIVE</div>
+</header>
+
+<main>
+  <!-- ---------------- colonne gauche ---------------- -->
+  <section class="panneau" id="pan-gauche">
+    <div class="titre"><span id="tg-titre">TRAJECTOIRE</span><span id="tg-info" class="nombre"></span></div>
+    <div class="corps sans-marge" id="tg-corps">
+      <canvas id="cv-traj"></canvas>
+      <canvas id="cv-traj-sur"></canvas>
+    </div>
+    <div class="corps" id="tg-html" hidden></div>
+  </section>
+
+  <!-- ---------------- colonne centrale : JAMAIS masquee (EF-709) ---------------- -->
+  <section id="col-centre">
+    <div class="panneau" id="bloc-dominant">
+      <div id="dom-haut">
+        <span id="dom-etiquette">VITESSE SOL</span>
+        <span id="dom-chips"></span>
+      </div>
+      <div id="dom-milieu">
+        <span id="dom-valeur" class="nombre">—</span>
+        <span id="dom-unite">km/h</span>
+      </div>
+      <div id="dom-raisons"></div>
+      <div id="jauge"><div id="jauge-plein"></div></div>
+      <div id="jauge-echelle"><span>0</span><span id="jauge-max" class="nombre"></span></div>
+    </div>
+    <div class="panneau" id="bloc-second">
+      <div id="sec-ligne">
+        <span id="sec-etiquette">DELTA-TIME</span>
+        <span id="sec-valeur" class="nombre">—</span>
+        <span id="sec-unite"></span>
+      </div>
+      <div id="sec-detail"></div>
+    </div>
+    <div class="panneau" id="grille-vit">
+      <div class="mini"><div class="e">CAP GNSS</div><div class="v nombre" id="m-route">—</div></div>
+      <div class="mini"><div class="e">V. VERTIC.</div><div class="v nombre" id="m-vz">—</div></div>
+      <div class="mini"><div class="e">INCERT. σ</div><div class="v nombre" id="m-sigma">—</div></div>
+      <div class="mini"><div class="e">AGE DONNEE</div><div class="v nombre" id="m-age">—</div></div>
+    </div>
+  </section>
+
+  <!-- ---------------- colonne droite ---------------- -->
+  <section class="panneau" id="pan-droite">
+    <div class="titre"><span id="td-titre">DIAGRAMME g-g</span><span id="td-info" class="nombre"></span></div>
+    <div class="corps sans-marge" id="td-corps">
+      <canvas id="cv-gg"></canvas>
+    </div>
+    <div class="corps" id="td-html" hidden></div>
+  </section>
+</main>
+
+<div id="onglets">
+  <button class="onglet actif" data-onglet="pilote">1 · PILOTE</button>
+  <button class="onglet" data-onglet="systeme">2 · SYSTEME</button>
+  <button class="onglet" data-onglet="evenements">3 · EVENEMENTS</button>
+  <button class="onglet exp" data-onglet="experimental">4 · exp_ EXPERIMENTAL</button>
+  <span id="aide">A acquitter tout · S armer le son · 1-4 onglets · les onglets ne masquent
+    jamais la vitesse, l'armement, le log, le fix, le lien ni les alertes (EF-709)</span>
+</div>
+
+<footer>
+  <div class="case" id="c-etat"><div class="e">ETAT / ARMEMENT</div><div class="v">—</div><div class="s"></div></div>
+  <div class="case" id="c-log"><div class="e">LOG</div><div class="v">—</div><div class="s"></div></div>
+  <div class="case" id="c-fix"><div class="e">QUALITE DU FIX</div><div class="v">—</div><div class="s"></div></div>
+  <div class="case" id="c-rssi"><div class="e">RSSI / SNR</div><div class="v">—</div><div class="s"></div></div>
+  <div class="case" id="c-pertes"><div class="e">PAQUETS PERDUS</div><div class="v">—</div><div class="s"></div></div>
+  <div class="case" id="c-auto"><div class="e">AUTONOMIE</div><div class="v">—</div><div class="s"></div></div>
+  <div class="case" id="c-lat"><div class="e">LATENCE</div><div class="v">—</div><div class="s"></div></div>
+  <div class="case" id="c-age"><div class="e">AGE AFFICHAGE</div><div class="v">—</div><div class="s"></div></div>
+  <div class="case" id="c-session"><div class="e">SESSION</div><div class="v">—</div><div class="s"></div></div>
+</footer>
+
+<script>
+"use strict";
+/* ===================================================================== *
+ *  0. Constantes de la page
+ * ===================================================================== */
+
+/* Delai de garde de l'attente longue demande au serveur. Le serveur repond
+   des qu'il y a du neuf ; ce delai n'est que la duree au bout de laquelle il
+   repond « rien de neuf » pour que la connexion ne meure pas dans un pare-feu. */
+const ATTENTE_MS = 4000;
+/* Marge au-dela de laquelle on considere la requete perdue. */
+const MARGE_ABANDON_MS = 3000;
+/* Au-dela de cet age sans reponse du serveur, plus rien a l'ecran n'est courant. */
+const SEUIL_HORS_LIGNE_MS = 1500;
+/* Capacites cote client. Elles doublent celles du serveur : le client ne doit
+   jamais etre le premier a jeter un point. */
+const CAP_TRAJ = 60000;
+const CAP_GG = 8000;
+
+const V_CLASSE = {valide:"valide", degrade:"degrade", perime:"perime",
+                  invalide:"invalide", indisponible:"indisponible"};
+
+/* Texte d'aide restaure des qu'aucun message d'erreur ne l'occupe. */
+const AIDE_INITIALE = document.getElementById("aide").textContent;
+
+/* ===================================================================== *
+ *  1. Formatage — francais, virgule decimale, jamais de valeur inventee
+ * ===================================================================== */
+
+/** Formate un nombre avec `d` decimales, virgule decimale.
+ *  Rend `null` si l'entree n'est pas un nombre : l'appelant DOIT alors
+ *  afficher « — » et la raison, jamais un zero de remplacement. */
+function nb(v, d) {
+  if (v === null || v === undefined || typeof v !== "number" || !isFinite(v)) return null;
+  return v.toFixed(d === undefined ? 0 : d).replace(".", ",");
+}
+/** Formate un nombre signe (delta-time, acceleration) : le signe positif est
+ *  explicite. Un zero apres arrondi ne porte AUCUN signe : « -0,0 » suggere une
+ *  valeur negative la ou la mesure ne distingue plus les deux cotes. */
+function nbSigne(v, d) {
+  const t = nb(v, d);
+  if (t === null) return null;
+  if (parseFloat(t.replace(",", ".")) === 0) return t.replace("-", "");
+  return (v > 0 ? "+" : "") + t;
+}
+/** Duree en secondes -> texte court lisible. */
+function duree(s) {
+  if (typeof s !== "number" || !isFinite(s)) return "—";
+  if (s < 60) return nb(s, 0) + " s";
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + " min " + String(Math.floor(s % 60)).padStart(2, "0") + " s";
+  return Math.floor(m / 60) + " h " + String(m % 60).padStart(2, "0") + " min";
+}
+function texte(el, s) { if (el && el.textContent !== s) el.textContent = s; }
+function vide(el) { while (el.firstChild) el.removeChild(el.firstChild); }
+function creer(balise, classe, contenu) {
+  const e = document.createElement(balise);
+  if (classe) e.className = classe;
+  if (contenu !== undefined && contenu !== null) e.textContent = contenu;
+  return e;
+}
+function $(id) { return document.getElementById(id); }
+
+/* ===================================================================== *
+ *  2. Son — EF-706
+ *
+ *  WARNING = son CONTINU (deux tons alternes, comme un avertisseur de bord).
+ *  CAUTION = son UNIQUE, une fois par occurrence d'alerte.
+ *
+ *  Le son est le canal PRINCIPAL : le pilote regarde la voiture, pas l'ecran.
+ *  Un navigateur refuse de produire du son avant un geste utilisateur. Ce refus
+ *  n'est donc PAS masque : tant que le son n'est pas arme, le bouton le dit et
+ *  clignote des qu'un WARNING est actif. Un dashboard muet sans le dire serait
+ *  exactement la panne silencieuse que le CDC interdit.
+ * ===================================================================== */
+const Son = {
+  ctx: null, arme: false,
+  osc: null, gain: null, minuterie: null, aigu: false,
+  cautionsJouees: new Set(),
+
+  armer() {
+    if (this.arme) return;
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) { this.echec("ce navigateur n'expose pas WebAudio"); return; }
+    try {
+      this.ctx = new Ctx();
+      this.gain = this.ctx.createGain();
+      this.gain.gain.value = 0.0;
+      this.gain.connect(this.ctx.destination);
+      if (this.ctx.state === "suspended") this.ctx.resume();
+      this.arme = true;
+      this.bip(880, 0.12, 0.18);         // confirmation audible de l'armement
+    } catch (e) {
+      this.echec(String(e));
+      return;
+    }
+    const b = $("btn-son");
+    b.className = "arme";
+    b.textContent = "SON ARME — S";
+  },
+  echec(raison) {
+    const b = $("btn-son");
+    b.className = "non-arme";
+    b.textContent = "SON INDISPONIBLE";
+    b.title = "Son impossible : " + raison + " — le canal sonore est perdu, "
+            + "surveiller le bandeau visuel.";
+  },
+  /** Impulsion unique, enveloppe douce pour ne pas claquer dans les enceintes. */
+  bip(frequence, duree_s, volume) {
+    if (!this.arme) return;
+    const t = this.ctx.currentTime;
+    const o = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    o.type = "square";
+    o.frequency.value = frequence;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(volume, t + 0.012);
+    g.gain.setValueAtTime(volume, t + duree_s - 0.03);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + duree_s);
+    o.connect(g); g.connect(this.ctx.destination);
+    o.start(t); o.stop(t + duree_s + 0.02);
+  },
+  warningDemarrer() {
+    if (!this.arme || this.osc) return;
+    this.osc = this.ctx.createOscillator();
+    this.osc.type = "square";
+    this.osc.frequency.value = 920;
+    this.osc.connect(this.gain);
+    this.osc.start();
+    this.gain.gain.setTargetAtTime(0.22, this.ctx.currentTime, 0.01);
+    // Alternance 920/620 Hz toutes les 320 ms : le son reste CONTINU, seule la
+    // hauteur change. Un son continu a hauteur fixe se confond avec un bruit
+    // d'ambiance au bout de quelques secondes.
+    this.minuterie = setInterval(() => {
+      if (!this.osc) return;
+      this.aigu = !this.aigu;
+      this.osc.frequency.setValueAtTime(this.aigu ? 620 : 920, this.ctx.currentTime);
+    }, 320);
+  },
+  warningArreter() {
+    if (this.minuterie) { clearInterval(this.minuterie); this.minuterie = null; }
+    if (this.osc) {
+      this.gain.gain.setTargetAtTime(0.0, this.ctx.currentTime, 0.02);
+      const o = this.osc; this.osc = null;
+      try { o.stop(this.ctx.currentTime + 0.15); } catch (e) { /* deja arretee */ }
+    }
+  },
+  /** Un CAUTION sonne UNE fois par occurrence (cle = identifiant#occurrence). */
+  caution(cles) {
+    for (const cle of cles) {
+      if (!this.cautionsJouees.has(cle)) {
+        this.cautionsJouees.add(cle);
+        this.bip(660, 0.45, 0.20);
+      }
+    }
+    // On oublie les cles disparues, sinon l'ensemble croit sans fin sur une
+    // session longue. Une alerte qui reapparait change d'occurrence, donc de
+    // cle : elle resonnera, c'est voulu (EF-705).
+    if (this.cautionsJouees.size > 200) {
+      const vivantes = new Set(cles);
+      for (const cle of Array.from(this.cautionsJouees))
+        if (!vivantes.has(cle)) this.cautionsJouees.delete(cle);
+    }
+  }
+};
+
+/* ===================================================================== *
+ *  3. Etat local de la page
+ * ===================================================================== */
+const Etat = {
+  version: null,          // version de l'instantane serveur deja vue
+  idxTraj: null,          // index de trajectoire deja recu
+  idxGG: null,            // index g-g deja recu
+  traj: [],               // [est_m, nord_m, km/h, degrade(0|1)]
+  gg: [],                 // [lateral_g, longitudinal_g, suspect(0|1)]
+  dernier: null,          // dernier instantane complet recu
+  tDernierSucces: 0,      // performance.now() du dernier /etat reussi
+  echecs: 0,
+  derniereErreur: "",
+  onglet: "pilote",
+  acqLocal: new Set(),    // acquittements des alertes fabriquees ici
+  messageAcq: ""
+};
+
+/* ===================================================================== *
+ *  4. Boucle de transport — attente longue (EF-708)
+ *
+ *  Aucune scrutation periodique : on redemande immediatement, et c'est le
+ *  serveur qui retient la reponse jusqu'a ce qu'il ait du neuf. La latence
+ *  affichee est donc celle de la donnee, pas celle d'un tic d'horloge.
+ * ===================================================================== */
+async function boucle() {
+  for (;;) {
+    const p = new URLSearchParams();
+    if (Etat.version !== null) { p.set("v", Etat.version); p.set("attente_ms", ATTENTE_MS); }
+    if (Etat.idxTraj !== null) p.set("t", Etat.idxTraj);
+    if (Etat.idxGG !== null) p.set("g", Etat.idxGG);
+
+    const abandon = new AbortController();
+    const minuterie = setTimeout(() => abandon.abort(), ATTENTE_MS + MARGE_ABANDON_MS);
+    try {
+      const r = await fetch("/etat?" + p.toString(), {signal: abandon.signal, cache: "no-store"});
+      clearTimeout(minuterie);
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const donnees = await r.json();
+      if (typeof donnees.version !== "number")
+        throw new Error("reponse sans champ version : format inattendu");
+      Etat.echecs = 0;
+      Etat.derniereErreur = "";
+      Etat.tDernierSucces = performance.now();
+      absorber(donnees);
+      rendre();
+    } catch (e) {
+      clearTimeout(minuterie);
+      Etat.echecs += 1;
+      Etat.derniereErreur = (e && e.name === "AbortError")
+        ? "delai depasse (" + (ATTENTE_MS + MARGE_ABANDON_MS) + " ms)"
+        : String(e && e.message ? e.message : e);
+      rendre();
+      // Recul progressif borne : 200 ms, 400, 800, ... plafonne a 2 s. On ne
+      // martele pas un serveur mort, mais on reprend vite des qu'il revient.
+      const attente = Math.min(2000, 200 * Math.pow(2, Math.min(Etat.echecs - 1, 4)));
+      await new Promise(res => setTimeout(res, attente));
+    }
+  }
+}
+
+/** Range l'instantane recu : traces incrementales, versions, index. */
+function absorber(d) {
+  Etat.dernier = d;
+  Etat.version = d.version;
+
+  const t = d.trajectoire;
+  if (t) {
+    if (t.reinitialiser) { Etat.traj = []; Traj.forcerRedessin(); }
+    for (const pt of t.points) Etat.traj.push(pt);
+    if (Etat.traj.length > CAP_TRAJ) {
+      Etat.traj.splice(0, Etat.traj.length - CAP_TRAJ);
+      Traj.forcerRedessin();
+    }
+    Etat.idxTraj = t.index;
+  }
+  const g = d.gg;
+  if (g) {
+    if (g.reinitialiser) Etat.gg = [];
+    for (const pt of g.points) Etat.gg.push(pt);
+    if (Etat.gg.length > CAP_GG) Etat.gg.splice(0, Etat.gg.length - CAP_GG);
+    Etat.idxGG = g.index;
+  }
+}
+
+/* ===================================================================== *
+ *  5. Alertes
+ * ===================================================================== */
+
+/** Alerte fabriquee par la page quand le serveur ne repond plus.
+ *  Elle porte message + cause MESUREE + action, comme toutes les autres
+ *  (EF-702) : une alerte sans action serait refusee par le serveur, elle
+ *  l'est aussi ici. Sa source est explicite : « navigateur ». */
+function alerteServeurPerdu(ageMs) {
+  const cle = "client_serveur_injoignable#1";
+  return {
+    id: "client_serveur_injoignable",
+    niveau: "WARNING",
+    message: "SERVEUR DASHBOARD INJOIGNABLE",
+    cause: "aucune reponse de /etat depuis " + nb(ageMs / 1000, 1) + " s ; "
+         + Etat.echecs + " tentative(s) en echec ; derniere erreur : "
+         + (Etat.derniereErreur || "inconnue"),
+    action: "RIEN A L'ECRAN N'EST COURANT — regarder la voiture ; verifier que "
+          + "serveur.py tourne encore sur ce portable",
+    source: "navigateur",
+    depuis_s: ageMs / 1000,
+    acquittee: Etat.acqLocal.has(cle),
+    cle: cle,
+    locale: true
+  };
+}
+
+function rendreAlertes(d, horsLigne, ageMs) {
+  let liste = (d && d.alertes && Array.isArray(d.alertes.liste)) ? d.alertes.liste.slice() : [];
+  // Une alerte du serveur devient trompeuse quand le serveur ne repond plus :
+  // on la garde (le contexte est utile) mais la ligne hors-ligne passe devant.
+  if (horsLigne) liste.unshift(alerteServeurPerdu(ageMs));
+
+  const nonAcq = liste.filter(a => !a.acquittee);
+  const mw = nonAcq.some(a => a.niveau === "WARNING");
+  const mc = nonAcq.some(a => a.niveau === "CAUTION");
+
+  const bw = $("master-warning"), bc = $("master-caution");
+  bw.className = "master" + (mw ? " actif clignote" : "");
+  bc.className = "master" + (mc ? " actif" : "");
+  texte($("mw-sous"), mw ? nonAcq.filter(a => a.niveau === "WARNING").length + " active(s)"
+                         : (liste.some(a => a.niveau === "WARNING") ? "acquitte" : ""));
+  texte($("mc-sous"), mc ? nonAcq.filter(a => a.niveau === "CAUTION").length + " active(s)"
+                         : (liste.some(a => a.niveau === "CAUTION") ? "acquitte" : ""));
+
+  // --- canal sonore (EF-706) ---
+  if (Son.arme) {
+    if (mw) Son.warningDemarrer(); else Son.warningArreter();
+    Son.caution(nonAcq.filter(a => a.niveau === "CAUTION").map(a => a.cle));
+  } else {
+    const b = $("btn-son");
+    if (b.className.indexOf("arme") !== 0)
+      b.className = "non-arme" + (mw || mc ? " urgent" : "");
+  }
+  document.title = (mw ? "!! WARNING — " : (mc ? "! CAUTION — " : "")) + "AI_RC dashboard";
+
+  const zone = $("liste-alertes");
+  vide(zone);
+  $("aucune-alerte").hidden = liste.length !== 0;
+  for (const a of liste) {
+    const ligne = creer("div", "alerte " + a.niveau + (a.acquittee ? " acq" : ""));
+    ligne.appendChild(creer("div", "niv", a.niveau));
+
+    const centre = creer("div");
+    centre.appendChild(creer("div", "msg", a.message));
+    const cause = creer("div", "cause");
+    cause.appendChild(creer("span", "etiq", "CAUSE"));
+    cause.appendChild(document.createTextNode(a.cause));
+    centre.appendChild(cause);
+    const action = creer("div", "action");
+    action.appendChild(creer("span", "etiq", "ACTION"));
+    action.appendChild(document.createTextNode(a.action));
+    centre.appendChild(action);
+    ligne.appendChild(centre);
+
+    const droite = creer("div", "meta");
+    droite.appendChild(creer("div", null, duree(a.depuis_s)));
+    droite.appendChild(creer("div", null, a.source));
+    if (!a.acquittee) {
+      const b = creer("button", null, "ACQ");
+      b.title = "Acquitter cette alerte (elle reste affichee, elle cesse de sonner)";
+      b.addEventListener("click", () => acquitter(a));
+      droite.appendChild(b);
+    } else {
+      droite.appendChild(creer("div", null, "ACQUITTEE"));
+    }
+    ligne.appendChild(droite);
+    zone.appendChild(ligne);
+  }
+}
+
+/** Acquittement. Un echec reseau n'est PAS avale : sans confirmation du
+ *  serveur, l'alerte reste non acquittee et continue de sonner. */
+async function acquitter(a) {
+  if (a.locale) { Etat.acqLocal.add(a.cle); rendre(); return; }
+  try {
+    const r = await fetch("/acquitter", {
+      method: "POST", cache: "no-store",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({cle: a.cle})
+    });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    Etat.messageAcq = "";
+  } catch (e) {
+    Etat.messageAcq = "acquittement refuse : " + (e.message || e);
+    rendre();
+  }
+}
+async function acquitterTout() {
+  // Les alertes fabriquees ici (perte du serveur) s'acquittent localement :
+  // le serveur, par definition, ne peut pas les connaitre.
+  Etat.acqLocal.add("client_serveur_injoignable#1");
+  try {
+    const r = await fetch("/acquitter", {
+      method: "POST", cache: "no-store",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({tout: true})
+    });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    Etat.messageAcq = "";
+  } catch (e) {
+    Etat.messageAcq = "acquittement refuse : " + (e.message || e);
+  }
+  rendre();
+}
+
+/* ===================================================================== *
+ *  6. Colonne centrale — vitesse et delta-time
+ * ===================================================================== */
+
+/** Applique une grandeur {valeur, validite, raisons} au grand bloc central.
+ *  Une valeur perimee reste lisible mais BARREE et marquee : on ne la
+ *  presente jamais comme courante, et on ne l'efface pas non plus, car
+ *  connaitre la derniere vitesse mesuree et son age reste une information. */
+function poserDominante(etiquette, valeurTexte, unite, validite, raisons,
+                        fraction, texteEchelle) {
+  texte($("dom-etiquette"), etiquette);
+  const v = $("dom-valeur");
+  texte(v, valeurTexte === null ? "—" : valeurTexte);
+  v.className = "nombre " + (validite === "valide" ? "" : "v-" + validite);
+  texte($("dom-unite"), unite);
+
+  const chips = $("dom-chips");
+  vide(chips);
+  const c = creer("span", "chip " + (V_CLASSE[validite] || ""), validite.toUpperCase());
+  chips.appendChild(c);
+
+  const zoneR = $("dom-raisons");
+  texte(zoneR, (raisons && raisons.length) ? raisons.join(" · ") : "");
+
+  const bloc = $("bloc-dominant");
+  const marque = (validite === "perime" || validite === "invalide");
+  if (bloc.classList.contains("hachure") !== marque) bloc.classList.toggle("hachure", marque);
+
+  $("jauge-plein").style.width = (fraction === null ? 0 : Math.max(0, Math.min(1, fraction)) * 100) + "%";
+  $("jauge-plein").style.background =
+    validite === "valide" ? "var(--ok)" :
+    validite === "degrade" ? "var(--caution)" : "#5a6570";
+  texte($("jauge-max"), texteEchelle);
+  return chips;
+}
+
+function rendreCentre(d) {
+  const vitesse = d.vitesse || {valeur: null, validite: "indisponible", raisons: ["pas de donnee"]};
+  const delta = d.delta_time || {valeur_s: null, validite: "indisponible", raisons: []};
+  const pleineEchelle = typeof d.pleine_echelle_kmh === "number" ? d.pleine_echelle_kmh : 400;
+  const dominant = d.profil_dominant === "delta_time" ? "delta_time" : "vitesse";
+
+  if (dominant === "vitesse") {
+    const t = nb(vitesse.valeur, vitesse.valeur !== null && Math.abs(vitesse.valeur) < 100 ? 1 : 0);
+    const chips = poserDominante("VITESSE SOL", t, "km/h", vitesse.validite,
+      vitesse.raisons, vitesse.valeur === null ? null : vitesse.valeur / pleineEchelle,
+      nb(pleineEchelle, 0) + " km/h");
+    for (const dr of (vitesse.drapeaux || []))
+      chips.appendChild(creer("span", "chip drapeau", dr));
+    if (vitesse.source) chips.appendChild(creer("span", "chip", vitesse.source));
+
+    // Second bloc : delta-time, present mais discret hors profil touring.
+    texte($("sec-etiquette"), "DELTA-TIME");
+    const dt = nbSigne(delta.valeur_s, 3);
+    const sv = $("sec-valeur");
+    texte(sv, dt === null ? "—" : dt);
+    sv.className = "nombre " + couleurDelta(delta);
+    texte($("sec-unite"), dt === null ? "" : "s");
+    texte($("sec-detail"), detailDelta(delta));
+  } else {
+    // EF-710 : en profil touring, le delta-time DOIT dominer.
+    const dt = nbSigne(delta.valeur_s, 3);
+    const chips = poserDominante("DELTA-TIME", dt, "s", delta.validite, delta.raisons,
+      delta.valeur_s === null ? null : 0.5 + Math.max(-0.5, Math.min(0.5, -delta.valeur_s / 4)),
+      "reference " + (delta.reference || "non declaree"));
+    $("dom-valeur").style.color =
+      (delta.validite === "valide" && typeof delta.valeur_s === "number")
+        ? (delta.valeur_s <= 0 ? "var(--ok)" : "var(--warning)") : "";
+    if (delta.secteur) chips.appendChild(creer("span", "chip", "secteur " + delta.secteur));
+
+    texte($("sec-etiquette"), "VITESSE SOL");
+    const t = nb(vitesse.valeur, 1);
+    const sv = $("sec-valeur");
+    texte(sv, t === null ? "—" : t);
+    sv.className = "nombre " + (vitesse.validite === "valide" ? "" : "v-" + vitesse.validite);
+    texte($("sec-unite"), t === null ? "" : "km/h");
+    texte($("sec-detail"), vitesse.validite.toUpperCase()
+      + ((vitesse.raisons && vitesse.raisons.length) ? " — " + vitesse.raisons.join(" · ") : ""));
+  }
+  if (dominant === "vitesse") $("dom-valeur").style.color = "";
+
+  // Quatre miniatures : jamais de valeur sans son unite, jamais un zero muet.
+  // La radio (trame CHAUD, CDC EF-302/304) ne transporte ni route ni vitesse
+  // verticale ni sigma : ces champs sont alors ABSENTS (pas None) du JSON,
+  // et chaque miniature retombe sur "—" plutot que d'afficher "null".
+  const dispo = vitesse.valeur !== null && vitesse.validite !== "indisponible";
+  poserMini("m-route", dispo && vitesse.route_deg != null
+    ? nb(vitesse.route_deg, 0) + " °" : "—", vitesse.validite);
+  poserMini("m-vz", dispo && vitesse.vitesse_verticale_ms != null
+    ? nbSigne(vitesse.vitesse_verticale_ms, 1) + " m/s" : "—", vitesse.validite);
+  poserMini("m-sigma", dispo && vitesse.sigma != null
+    ? "± " + nb(vitesse.sigma, 2) + " km/h" : "—", vitesse.validite);
+  poserMini("m-age", dispo && vitesse.age_ms != null
+    ? nb(vitesse.age_ms, 0) + " ms" : "—", vitesse.validite);
+}
+function poserMini(id, valeur, validite) {
+  const e = $(id);
+  texte(e, valeur);
+  e.className = "v nombre " + (validite === "valide" || valeur === "—" ? "" : "v-" + validite);
+}
+function couleurDelta(delta) {
+  if (delta.validite !== "valide" || typeof delta.valeur_s !== "number")
+    return "v-" + (delta.validite || "indisponible");
+  return "";
+}
+function detailDelta(delta) {
+  const bouts = [];
+  bouts.push(delta.validite.toUpperCase());
+  if (delta.reference) bouts.push("ref. " + delta.reference);
+  if (delta.secteur) bouts.push("secteur " + delta.secteur);
+  if (delta.raisons && delta.raisons.length) bouts.push(delta.raisons.join(" · "));
+  return bouts.join(" — ");
+}
+
+/* ===================================================================== *
+ *  7. Bandeau bas — EF-709, permanent, hors onglets
+ * ===================================================================== */
+/** Remplit une case du bandeau bas. Le texte complet est aussi mis en `title` :
+ *  une case etroite tronque a l'ecran, jamais dans la donnee. */
+function poserCase(id, valeur, sous, niveau) {
+  const e = $(id);
+  e.className = "case" + (niveau ? " " + niveau : "");
+  texte(e.children[1], valeur);
+  texte(e.children[2], sous);
+  const complet = valeur + " — " + sous;
+  if (e.title !== complet) e.title = complet;
+}
+
+function rendreBas(d, horsLigne, ageAffichageMs) {
+  const sys = d.systeme || {};
+  const fix = d.fix || {};
+  const lien = d.liaison || {};
+
+  // --- etat / armement ---
+  const etat = sys.etat === null || sys.etat === undefined ? "—" : sys.etat;
+  poserCase("c-etat", etat,
+    sys.en_piste === null || sys.en_piste === undefined
+      ? "phase inconnue : aucune inhibition appliquee"
+      : (sys.en_piste ? "EN PISTE — inhibitions levees" : "au stand — inhibitions actives"),
+    sys.en_piste === true ? "alerte-c" : "");
+
+  // --- log ---
+  let vLog = "—", sLog = "aucun en-tete de run recu";
+  if (sys.log) {
+    vLog = (sys.log_actif === false ? "ARRETE" : "ACTIF") + " · " + sys.log;
+    sLog = "";
+    if (sys.pied) {
+      sLog = "run clos : " + duree(sys.pied.duree_s) + " · " + sys.pied.trames + " trames · "
+           + sys.pied.echantillons_perdus + " ech. perdus"
+           + (sys.pied.fin_normale ? "" : " · FIN ANORMALE");
+    } else if (typeof sys.tampon_pct === "number") {
+      sLog = "tampon " + sys.tampon_pct + " %";
+    }
+  }
+  poserCase("c-log", vLog, sLog,
+    sys.pied && !sys.pied.fin_normale ? "alerte-c" :
+    (sys.log_actif === true ? "ok" : ""));
+
+  // --- fix ---
+  if (fix.disponible) {
+    poserCase("c-fix", fix.nom + " · " + fix.satellites + " sat",
+      "C/N0 " + fix.cn0_dbhz + " dBHz · ±" + nb(fix.precision_horiz_m, 2) + " m · "
+      + nb(fix.age_ms, 0) + " ms"
+      + ((fix.drapeaux && fix.drapeaux.length) ? " · " + fix.drapeaux.join(" ") : ""),
+      fix.type >= 3 ? "ok" : "alerte-c");
+  } else {
+    poserCase("c-fix", "—", fix.raison || "aucune information de fix", "alerte-c");
+  }
+
+  // --- RSSI / SNR ---
+  if (typeof lien.rssi_dbm === "number") {
+    poserCase("c-rssi", nb(lien.rssi_dbm, 0) + " dBm",
+      (typeof lien.snr_db === "number" ? "SNR " + nb(lien.snr_db, 1) + " dB" : "SNR inconnu")
+      + (typeof lien.age_lien_ms === "number" ? " · " + nb(lien.age_lien_ms, 0) + " ms" : ""),
+      lien.rssi_dbm < -110 ? "alerte-c" : "");
+  } else {
+    // Le serveur refuse d'inventer un RSSI tant que la charge de la trame LIEN
+    // n'est pas figee. La page ne l'invente pas davantage : elle affiche pourquoi.
+    poserCase("c-rssi", "—", lien.raison_rssi || "aucune trame LIEN recue", "");
+  }
+
+  // --- pertes ---
+  const taux = lien.taux_perte_pmille;
+  poserCase("c-pertes",
+    (lien.paquets_manquants === undefined ? "—" : String(lien.paquets_manquants))
+    + (typeof taux === "number" ? "  (" + nb(taux, 0) + " ‰)" : ""),
+    "recues " + (lien.trames_recues || 0) + " · CRC faux " + (lien.crc_faux || 0)
+    + " · resync " + (lien.resync || 0)
+    + (typeof lien.silence_ms === "number" ? " · silence " + nb(lien.silence_ms, 0) + " ms" : ""),
+    typeof taux === "number" && taux >= 50 ? "alerte-c" : "");
+
+  // --- autonomie restante ---
+  const aut = sys.autonomie || {valeur: null, validite: "indisponible", raisons: []};
+  if (aut.valeur === null || aut.valeur === undefined) {
+    poserCase("c-auto", "—", (aut.raisons && aut.raisons[0]) || "aucune trame SYS", "");
+  } else {
+    const minutes = aut.minutes_restantes;
+    poserCase("c-auto",
+      nb(aut.valeur, 0) + " %",
+      (aut.en_charge ? "EN CHARGE · " : "")
+      + (typeof minutes === "number"
+         ? "reste " + duree(minutes * 60)
+         : "duree restante indisponible (capacite du pack non declaree)")
+      + " · " + (typeof aut.tension_mv === "number" ? nb(aut.tension_mv / 1000, 2) + " V" : "tension inconnue")
+      + " · " + (typeof aut.courant_ma === "number" ? aut.courant_ma + " mA" : "courant inconnu")
+      + (aut.validite !== "valide" ? " · " + aut.validite.toUpperCase() : ""),
+      aut.valeur <= 10 ? "alerte-w" : (aut.valeur <= 20 ? "alerte-c" : "ok"));
+  }
+
+  // --- latence mesuree contre budget EF-708 ---
+  const budget = typeof d.budget_latence_ms === "number" ? d.budget_latence_ms : 100;
+  if (typeof d.latence_ms === "number") {
+    poserCase("c-lat", nb(d.latence_ms, 0) + " ms",
+      "budget " + nb(budget, 0) + " ms (EF-708)"
+      + (d.flux_actif === false ? " · FLUX MORT" : ""),
+      d.latence_ms > budget ? "alerte-c" : "ok");
+  } else {
+    poserCase("c-lat", "—", "aucune trame recue : latence non mesurable", "");
+  }
+
+  // --- age de l'affichage lui-meme ---
+  poserCase("c-age", nb(ageAffichageMs, 0) + " ms",
+    horsLigne ? "SERVEUR MUET — valeurs figees, non courantes"
+              : "delai depuis la derniere reponse du serveur",
+    horsLigne ? "alerte-w" : "ok");
+
+  // --- session ---
+  const s = d.session || {};
+  if (s.presente) {
+    poserCase("c-session", s.profil_nom,
+      "radio " + s.mode_radio + " · fw " + s.version_firmware
+      + " · horloge " + duree(d.horloge_s), "");
+  } else {
+    poserCase("c-session", "—", s.raison || "aucun en-tete de run", "alerte-c");
+  }
+}
+
+/* ===================================================================== *
+ *  8. Trajectoire (canvas)
+ *
+ *  Dessin incremental : la trace deja tracee n'est pas redessinee a chaque
+ *  rafraichissement. Un redessin complet n'a lieu que si la vue change
+ *  (nouveau point hors du cadre, redimensionnement, nouveau run).
+ * ===================================================================== */
+const Traj = {
+  cv: null, ctx: null, cvSur: null, ctxSur: null, l: 0, h: 0, dpr: 1,
+  boite: null,             // {x0,y0,x1,y1} en metres, cadre courant
+  dessines: 0,             // nombre de points deja traces
+
+  init() {
+    this.cv = $("cv-traj");
+    this.ctx = this.cv.getContext("2d");
+    this.cvSur = $("cv-traj-sur");
+    this.ctxSur = this.cvSur.getContext("2d");
+    const ro = new ResizeObserver(() => this.redimensionner());
+    ro.observe($("tg-corps"));
+    this.redimensionner();
+  },
+  forcerRedessin() { this.dessines = 0; this.boite = null; },
+  redimensionner() {
+    const r = $("tg-corps").getBoundingClientRect();
+    this.dpr = window.devicePixelRatio || 1;
+    this.l = Math.max(50, Math.floor(r.width));
+    this.h = Math.max(50, Math.floor(r.height));
+    for (const c of [this.cv, this.cvSur]) {
+      c.width = Math.floor(this.l * this.dpr);
+      c.height = Math.floor(this.h * this.dpr);
+    }
+    this.forcerRedessin();
+    this.dessiner();
+  },
+  /** Recalcule le cadre avec 10 % de marge. Etendue minimale de 20 m pour
+   *  qu'un vehicule a l'arret ne produise pas un zoom infini sur le bruit. */
+  recadrer(pts) {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const p of pts) {
+      if (p[0] < x0) x0 = p[0]; if (p[0] > x1) x1 = p[0];
+      if (p[1] < y0) y0 = p[1]; if (p[1] > y1) y1 = p[1];
+    }
+    if (!isFinite(x0)) { x0 = -10; x1 = 10; y0 = -10; y1 = 10; }
+    let cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+    let dx = Math.max(20, (x1 - x0) * 1.10), dy = Math.max(20, (y1 - y0) * 1.10);
+    this.boite = {x0: cx - dx / 2, x1: cx + dx / 2, y0: cy - dy / 2, y1: cy + dy / 2};
+  },
+  projeter(p) {
+    const b = this.boite;
+    const e = Math.min(this.l / (b.x1 - b.x0), this.h / (b.y1 - b.y0));
+    const ox = (this.l - (b.x1 - b.x0) * e) / 2;
+    const oy = (this.h - (b.y1 - b.y0) * e) / 2;
+    return [ox + (p[0] - b.x0) * e, this.h - (oy + (p[1] - b.y0) * e)];
+  },
+  dessiner() {
+    const pts = Etat.traj;
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const d = Etat.dernier;
+    const pleine = (d && typeof d.pleine_echelle_kmh === "number") ? d.pleine_echelle_kmh : 400;
+
+    // Faut-il tout reprendre ?
+    let complet = (this.dessines === 0) || !this.boite;
+    if (!complet && this.boite) {
+      for (let i = this.dessines; i < pts.length; i++) {
+        const p = pts[i];
+        if (p[0] < this.boite.x0 || p[0] > this.boite.x1 ||
+            p[1] < this.boite.y0 || p[1] > this.boite.y1) { complet = true; break; }
+      }
+    }
+    if (complet) { this.recadrer(pts); this.dessines = 0; }
+
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    if (complet) {
+      ctx.clearRect(0, 0, this.l, this.h);
+      this.fond();
+    }
+    ctx.lineWidth = 2.4;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    const debut = Math.max(1, this.dessines);
+    for (let i = debut; i < pts.length; i++) {
+      const a = pts[i - 1], b = pts[i];
+      const pa = this.projeter(a), pb = this.projeter(b);
+      ctx.beginPath();
+      ctx.moveTo(pa[0], pa[1]);
+      ctx.lineTo(pb[0], pb[1]);
+      // Un point de fix insuffisant n'est jamais colore comme une mesure sure :
+      // il sort en gris-violet mat, pour qu'on ne lise pas une vitesse dessus.
+      ctx.strokeStyle = (a[3] || b[3]) ? "#6d6480" : couleurVitesse(b[2], pleine);
+      ctx.stroke();
+    }
+    this.dessines = pts.length;
+
+    // Couche du dessus : entierement effacee a chaque image. Le marqueur ne
+    // laisse donc pas de trainee, et la legende n'efface pas la trace.
+    const sur = this.ctxSur;
+    sur.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    sur.clearRect(0, 0, this.l, this.h);
+    if (pts.length) {
+      const p = this.projeter(pts[pts.length - 1]);
+      sur.beginPath();
+      sur.arc(p[0], p[1], 6, 0, 6.283185307);
+      sur.fillStyle = "#ffffff";
+      sur.fill();
+      sur.lineWidth = 2;
+      sur.strokeStyle = "#000000";
+      sur.stroke();
+    }
+    this.legende(pleine);
+  },
+  fond() {
+    const ctx = this.ctx;
+    ctx.fillStyle = "#0c1015";
+    ctx.fillRect(0, 0, this.l, this.h);
+    // Grille metrique : pas choisi pour donner entre 4 et 10 divisions.
+    const b = this.boite;
+    const etendue = Math.max(b.x1 - b.x0, b.y1 - b.y0);
+    const brut = etendue / 6;
+    const exposant = Math.pow(10, Math.floor(Math.log10(brut)));
+    const pas = (brut / exposant >= 5 ? 5 : (brut / exposant >= 2 ? 2 : 1)) * exposant;
+    ctx.strokeStyle = "#1a212b";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let x = Math.ceil(b.x0 / pas) * pas; x <= b.x1; x += pas) {
+      const p = this.projeter([x, b.y0]);
+      ctx.moveTo(p[0], 0); ctx.lineTo(p[0], this.h);
+    }
+    for (let y = Math.ceil(b.y0 / pas) * pas; y <= b.y1; y += pas) {
+      const p = this.projeter([b.x0, y]);
+      ctx.moveTo(0, p[1]); ctx.lineTo(this.l, p[1]);
+    }
+    ctx.stroke();
+    ctx.fillStyle = "#5d6b7d";
+    ctx.font = "12px sans-serif";
+    ctx.fillText("grille " + (pas >= 1000 ? (pas / 1000) + " km" : pas + " m")
+                 + "  ·  nord en haut", 8, 16);
+  },
+  legende(pleine) {
+    const ctx = this.ctxSur;      // couche du dessus : n'efface aucune trace
+    const l = 150, h = 10, x = 8, y = this.h - 26;
+    ctx.fillStyle = "rgba(12,16,21,.86)";
+    ctx.fillRect(x - 4, y - 14, l + 90, h + 32);
+    for (let i = 0; i < l; i++) {
+      ctx.fillStyle = couleurVitesse(pleine * i / l, pleine);
+      ctx.fillRect(x + i, y, 1, h);
+    }
+    ctx.fillStyle = "#8b9aad";
+    ctx.font = "12px sans-serif";
+    ctx.fillText("0", x, y - 3);
+    ctx.fillText(nb(pleine, 0) + " km/h", x + l - 46, y - 3);
+    ctx.fillStyle = "#6d6480";
+    ctx.fillRect(x, y + h + 5, 22, 4);
+    ctx.fillStyle = "#8b9aad";
+    ctx.fillText("fix insuffisant ou degrade", x + 28, y + h + 10);
+  }
+};
+
+/** Rampe de couleur bleu -> vert -> ambre -> rouge. Purement decorative :
+ *  la valeur numerique reste la seule source de verite, la couleur n'est
+ *  jamais le seul porteur d'une information (elle double le trace). */
+function couleurVitesse(kmh, pleine) {
+  const t = Math.max(0, Math.min(1, (typeof kmh === "number" ? kmh : 0) / (pleine || 400)));
+  const arrets = [[0, 47, 108, 208], [0.35, 23, 179, 163], [0.65, 217, 194, 42], [1, 255, 90, 60]];
+  for (let i = 1; i < arrets.length; i++) {
+    if (t <= arrets[i][0]) {
+      const a = arrets[i - 1], b = arrets[i];
+      const u = (t - a[0]) / (b[0] - a[0]);
+      return "rgb(" + Math.round(a[1] + (b[1] - a[1]) * u) + ","
+                    + Math.round(a[2] + (b[2] - a[2]) * u) + ","
+                    + Math.round(a[3] + (b[3] - a[3]) * u) + ")";
+    }
+  }
+  return "rgb(255,90,60)";
+}
+
+/* ===================================================================== *
+ *  9. Diagramme g-g (canvas)
+ *
+ *  Convention corps : x avant, y droite, z vers le bas.
+ *    ecran x = lateral_g   (droite positive)
+ *    ecran y = -longitudinal_g  (acceleration vers le haut, freinage vers le bas)
+ *
+ *  EF-954 : AUCUNE grandeur experimentale n'est dessinee ici. Ce canvas ne lit
+ *  que d.gg, qui vient du compartiment etabli.
+ * ===================================================================== */
+const GG = {
+  cv: null, ctx: null, l: 0, h: 0, dpr: 1,
+  init() {
+    this.cv = $("cv-gg");
+    this.ctx = this.cv.getContext("2d");
+    const ro = new ResizeObserver(() => this.redimensionner());
+    ro.observe($("td-corps"));
+    this.redimensionner();
+  },
+  redimensionner() {
+    const r = $("td-corps").getBoundingClientRect();
+    this.dpr = window.devicePixelRatio || 1;
+    this.l = Math.max(50, Math.floor(r.width));
+    this.h = Math.max(50, Math.floor(r.height));
+    this.cv.width = Math.floor(this.l * this.dpr);
+    this.cv.height = Math.floor(this.h * this.dpr);
+    this.dessiner();
+  },
+  dessiner() {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const d = Etat.dernier;
+    const gg = (d && d.gg) ? d.gg : null;
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    ctx.clearRect(0, 0, this.l, this.h);
+    ctx.fillStyle = "#0c1015";
+    ctx.fillRect(0, 0, this.l, this.h);
+
+    const pleine = (gg && typeof gg.pleine_echelle_g === "number") ? gg.pleine_echelle_g : 3;
+    const cx = this.l / 2, cy = this.h / 2;
+    const rayon = Math.max(20, Math.min(this.l, this.h) / 2 - 26);
+    const ech = rayon / pleine;
+
+    // --- grille : cercles a chaque g entier ---
+    ctx.strokeStyle = "#1e2631";
+    ctx.fillStyle = "#5d6b7d";
+    ctx.font = "12px sans-serif";
+    ctx.lineWidth = 1;
+    for (let g = 1; g <= Math.ceil(pleine); g++) {
+      if (g > pleine) break;
+      ctx.beginPath();
+      ctx.arc(cx, cy, g * ech, 0, 6.283185307);
+      ctx.stroke();
+      ctx.fillText(g + " g", cx + 3, cy - g * ech + 13);
+    }
+    ctx.beginPath();
+    ctx.moveTo(cx - rayon, cy); ctx.lineTo(cx + rayon, cy);
+    ctx.moveTo(cx, cy - rayon); ctx.lineTo(cx, cy + rayon);
+    ctx.stroke();
+    ctx.fillStyle = "#7d8b9d";
+    ctx.fillText("ACCEL", cx + 6, cy - rayon + 2);
+    ctx.fillText("FREIN", cx + 6, cy + rayon - 2);
+    ctx.fillText("DROITE", cx + rayon - 46, cy - 6);
+    ctx.fillText("GAUCHE", cx - rayon + 4, cy - 6);
+
+    if (!gg || gg.disponible === false) {
+      ctx.fillStyle = "#c8d4e2";
+      ctx.font = "bold 15px sans-serif";
+      ctx.fillText("INDISPONIBLE", 12, 24);
+      ctx.fillStyle = "#9aa9bb";
+      ctx.font = "13px sans-serif";
+      envelopperTexte(ctx, (gg && gg.raison) ? gg.raison
+        : "aucune donnee accelerometre", 12, 44, this.l - 24, 17);
+      return;
+    }
+
+    // --- nuage des points ---
+    // Un point au-dela de la pleine echelle sortirait du cadre et disparaitrait
+    // sans laisser de trace : ce serait une perte SILENCIEUSE. Il est donc
+    // ramene sur le cercle de pleine echelle, dans une couleur distincte, ET
+    // compte. Le compteur est affiche : le pilote sait qu'il regarde un
+    // diagramme trop petit pour ce qui a ete mesure.
+    let horsEchelle = 0, moduleMax = 0;
+    for (const p of Etat.gg) {
+      const m = Math.hypot(p[0], p[1]);
+      if (m > moduleMax) moduleMax = m;
+      let x, y, dehors = m > pleine;
+      if (dehors) {
+        horsEchelle += 1;
+        x = cx + p[0] / m * pleine * ech;
+        y = cy - p[1] / m * pleine * ech;
+      } else {
+        x = cx + p[0] * ech;
+        y = cy - p[1] * ech;
+      }
+      ctx.fillStyle = dehors ? "rgba(255,63,48,.55)"
+                             : (p[2] ? "rgba(255,176,0,.30)" : "rgba(74,168,255,.28)");
+      ctx.fillRect(x - 1, y - 1, dehors ? 3 : 2, dehors ? 3 : 2);
+    }
+
+    // --- enveloppe observee ---
+    // Un secteur jamais visite vaut 0. Le relier a ses voisins tracerait un
+    // polygone qui passerait par l'origine : cela ressemblerait a une limite
+    // MESUREE de 0 g dans cette direction. On ne dessine donc QUE les secteurs
+    // renseignes, sous forme d'arcs.
+    const env = gg.enveloppe || [];
+    const n = env.length || (gg.secteurs || 36);
+    let envMax = 0;
+    if (env.length) {
+      ctx.lineWidth = 2.5;
+      for (let i = 0; i < env.length; i++) {
+        const m = env[i];
+        if (!(m > 0)) continue;
+        if (m > envMax) envMax = m;
+        // Secteur i = angles [(i/n)*2pi - pi, ((i+1)/n)*2pi - pi],
+        // angle = atan2(longitudinal, lateral) — cf. _mettre_a_jour_enveloppe.
+        const a0 = (i / n) * 6.283185307 - Math.PI;
+        const a1 = ((i + 1) / n) * 6.283185307 - Math.PI;
+        // Un secteur ramene a la pleine echelle est trace en rouge : sinon un
+        // arc a 3 g se lirait comme une mesure a 3 g alors qu'il en vaut 5.
+        ctx.strokeStyle = m > pleine ? "#ff3f30" : "#ff9d3c";
+        ctx.beginPath();
+        // y ecran inverse : un angle mathematique positif monte a l'ecran.
+        ctx.arc(cx, cy, Math.min(m, pleine) * ech, -a1, -a0);
+        ctx.stroke();
+      }
+    }
+    if (horsEchelle > 0 || envMax > pleine) {
+      ctx.fillStyle = "#ff6b60";
+      ctx.font = "bold 13px sans-serif";
+      envelopperTexte(ctx, "HORS ECHELLE : " + horsEchelle + " point(s) ramene(s) sur le "
+                    + "cercle · module maximal mesure " + nb(Math.max(moduleMax, envMax), 2)
+                    + " g pour une pleine echelle de " + nb(pleine, 1) + " g",
+                    10, this.h - 58, this.l - 20, 15);
+    }
+
+    // --- point courant ---
+    const c = gg.courant;
+    if (c) {
+      const mc = Math.hypot(c.lateral_g, c.longitudinal_g);
+      const k = mc > pleine ? pleine / mc : 1;      // ramene sur le cercle, annonce plus bas
+      const x = cx + c.lateral_g * k * ech, y = cy - c.longitudinal_g * k * ech;
+      ctx.beginPath();
+      ctx.arc(x, y, 9, 0, 6.283185307);
+      if (k < 1) {
+        ctx.strokeStyle = "#ff3f30"; ctx.lineWidth = 3; ctx.stroke();
+      } else if (c.suspect) {
+        // Bloc marque ECRETE / HORS_BORNES / SATURE / FIGE : cercle creux.
+        // Il est trace parce que la donnee brute n'est jamais effacee (ENF-301),
+        // mais il ne doit pas etre lu comme une mesure.
+        ctx.strokeStyle = "#ffb000"; ctx.lineWidth = 3; ctx.stroke();
+      } else {
+        ctx.fillStyle = "#ffffff"; ctx.fill();
+        ctx.strokeStyle = "#000000"; ctx.lineWidth = 2; ctx.stroke();
+      }
+      ctx.fillStyle = k < 1 ? "#ff6b60" : "#e6edf5";
+      ctx.font = "bold 14px sans-serif";
+      ctx.fillText("lat " + nb(c.lateral_g, 2) + " g   long " + nbSigne(c.longitudinal_g, 2) + " g"
+                   + (k < 1 ? "   — POINT COURANT HORS ECHELLE" : ""),
+                   10, this.h - 26);
+      if (c.qualite && c.qualite.length) {
+        ctx.fillStyle = "#ffb000";
+        ctx.font = "12px sans-serif";
+        ctx.fillText(c.qualite.join(" · "), 10, this.h - 10);
+      }
+    } else {
+      ctx.fillStyle = "#9aa9bb";
+      ctx.font = "13px sans-serif";
+      ctx.fillText("aucun bloc accelerometre recu", 10, this.h - 12);
+    }
+  }
+};
+
+/** Ecrit un texte long sur plusieurs lignes dans un canvas. */
+function envelopperTexte(ctx, s, x, y, largeur, interligne) {
+  const mots = String(s).split(" ");
+  let ligne = "";
+  for (const mot of mots) {
+    const essai = ligne ? ligne + " " + mot : mot;
+    if (ctx.measureText(essai).width > largeur && ligne) {
+      ctx.fillText(ligne, x, y);
+      y += interligne;
+      ligne = mot;
+    } else ligne = essai;
+  }
+  if (ligne) ctx.fillText(ligne, x, y);
+}
+
+/* ===================================================================== *
+ *  10. Onglets
+ *
+ *  Les onglets ne pilotent QUE les deux panneaux lateraux. La colonne
+ *  centrale et le bandeau bas restent affiches en permanence (EF-709).
+ * ===================================================================== */
+const ONGLETS = ["pilote", "systeme", "evenements", "experimental"];
+
+function choisirOnglet(nom) {
+  if (ONGLETS.indexOf(nom) < 0) nom = "pilote";
+  Etat.onglet = nom;
+  // L'onglet est dans l'adresse : au stand, on ouvre directement la vue voulue
+  // sur un second ecran sans avoir a cliquer.
+  if (location.hash !== "#" + nom) history.replaceState(null, "", "#" + nom);
+  for (const b of document.querySelectorAll(".onglet"))
+    b.classList.toggle("actif", b.dataset.onglet === nom);
+  const pilote = nom === "pilote";
+  $("tg-corps").hidden = !pilote;
+  $("td-corps").hidden = !pilote;
+  $("tg-html").hidden = pilote;
+  $("td-html").hidden = pilote;
+  $("pan-gauche").classList.toggle("zone-exp", nom === "experimental");
+  $("pan-droite").classList.toggle("zone-exp", nom === "experimental");
+  if (pilote) { Traj.redimensionner(); GG.redimensionner(); }
+  rendre();
+}
+
+function paire(parent, cle, valeur, classeValeur) {
+  const l = creer("div", "paire");
+  l.appendChild(creer("span", "c", cle));
+  l.appendChild(creer("span", "d" + (classeValeur ? " " + classeValeur : ""),
+    valeur === null || valeur === undefined ? "—" : String(valeur)));
+  parent.appendChild(l);
+  return l;
+}
+
+// CDC EF-613 : une valeur ESTIMEE (saisie de configuration a incertitude
+// declaree — masse, diametre de pneu, rapport final) n'est ni "mesuree" ni
+// "indisponible" : elle est disponible et exploitable, seulement moins sure.
+// `pmille` vient de `session.incertitude` :
+//   null       -> ce firmware ne declare pas encore ce champ (EF-613
+//                 anterieur) : on ne SAIT PAS si c'est mesure ou estime.
+//   0          -> incertitude declaree NULLE : mesuree/pesee, aucun chip.
+//   > 0        -> estimation CHIFFREE : chip "estimee", sans aucune des
+//                 couleurs de validite (voir .chip.estimee).
+function paireEstimee(parent, cle, valeurTexte, pmille) {
+  const l = creer("div", "paire");
+  l.appendChild(creer("span", "c", cle));
+  const d = creer("span", "d");
+  d.appendChild(document.createTextNode(valeurTexte));
+  if (pmille === null || pmille === undefined) {
+    const chip = creer("span", "chip inconnue", "incertitude non declaree");
+    chip.title = "firmware anterieur a EF-613 : rien ne prouve que cette "
+      + "valeur a ete mesuree plutot qu'estimee";
+    d.appendChild(document.createTextNode(" "));
+    d.appendChild(chip);
+  } else if (pmille > 0) {
+    const chip = creer("span", "chip estimee",
+      "~ estimation ± " + nb(pmille / 10, 1) + " %");
+    chip.title = "saisie de configuration, incertitude declaree — non "
+      + "mesuree par la carte";
+    d.appendChild(document.createTextNode(" "));
+    d.appendChild(chip);
+  }
+  l.appendChild(d);
+  parent.appendChild(l);
+  return l;
+}
+
+function rendreOngletSysteme(d) {
+  const g = $("tg-html"), dr = $("td-html");
+  texte($("tg-titre"), "SESSION ET CONFIGURATION");
+  texte($("td-titre"), "SANTE DE LA CARTE");
+  texte($("tg-info"), ""); texte($("td-info"), "");
+  vide(g); vide(dr);
+
+  const s = d.session || {};
+  g.appendChild(creer("h3", null, "EN-TETE DE RUN"));
+  if (!s.presente) {
+    const a = creer("div", "avert", s.raison || "aucun en-tete de run recu");
+    g.appendChild(a);
+  } else {
+    paire(g, "profil", s.profil_nom);
+    paire(g, "version de format", s.version_format);
+    paire(g, "version firmware", s.version_firmware);
+    paire(g, "CRC configuration", s.crc_config);
+    paire(g, "CRC terrain", s.crc_terrain);
+    paire(g, "mode de log", s.mode_log);
+    paire(g, "mode radio", s.mode_radio);
+    paire(g, "modele dynamique GNSS confirme", s.gnss_dyn_confirme ? "oui" : "NON");
+    // CDC EF-613 : masse, diametre de pneu et rapport final peuvent porter
+    // une incertitude DECLAREE (AIRC_T_INCERT) — une valeur presente n'est
+    // alors pas moins DISPONIBLE, elle est moins SURE (paireEstimee ci-
+    // dessus). Une valeur absente (0 / non declaree) garde son traitement
+    // "indisponible avec sa raison", inchange.
+    const inc = s.incertitude;
+    if (s.masse_g > 0) {
+      paireEstimee(g, "masse vehicule", s.masse_g + " g",
+        inc ? inc.masse_g_pmille : null);
+    } else {
+      paire(g, "masse vehicule", "non mesuree");
+    }
+    if (s.diametre_pneu_um > 0) {
+      paireEstimee(g, "diametre pneu", nb(s.diametre_pneu_um / 1000, 1) + " mm",
+        inc ? inc.diametre_pneu_um_pmille : null);
+    } else {
+      paire(g, "diametre pneu", "non declare");
+    }
+    if (s.rapport_final !== null) {
+      paireEstimee(g, "rapport final", nb(s.rapport_final, 3),
+        inc ? inc.rapport_final_x1000_pmille : null);
+    } else {
+      paire(g, "rapport final", "non declare");
+    }
+    paire(g, "masque de sources (brut)", s.masque_sources_brut
+      + (s.masque_interprete ? "" : " — non interprete"));
+
+    g.appendChild(creer("h3", null, "CADENCES REELLES RELUES (EX-08)"));
+    const t = creer("table");
+    const th = creer("tr");
+    for (const c of ["source", "cadence", "presente"]) th.appendChild(creer("th", null, c));
+    t.appendChild(th);
+    for (const [nom, hz] of Object.entries(s.cadences_hz || {})) {
+      const tr = creer("tr");
+      tr.appendChild(creer("td", null, nom));
+      tr.appendChild(creer("td", "n", hz > 0 ? hz + " Hz" : "—"));
+      tr.appendChild(creer("td", null, hz > 0 ? "oui" : "ABSENTE"));
+      t.appendChild(tr);
+    }
+    g.appendChild(t);
+  }
+
+  const r = d.reglages || {};
+  g.appendChild(creer("h3", null, "REGLAGES CHARGES"));
+  for (const o of (r.origine || [])) paire(g, "origine", o);
+  paire(g, "accel_mg_par_lsb", r.accel_mg_par_lsb === null
+    ? "NON DECLARE — aucune valeur en g ne sera publiee" : nb(r.accel_mg_par_lsb, 6));
+  for (const a of (r.avertissements || [])) g.appendChild(creer("div", "avert", a));
+
+  // --- colonne droite : sante ---
+  const sys = d.systeme || {};
+  dr.appendChild(creer("h3", null, "CHARGE ET MARGES"));
+  paire(dr, "CPU bord", typeof sys.cpu_pct === "number" ? sys.cpu_pct + " %" : null);
+  paire(dr, "tampon de log", typeof sys.tampon_pct === "number" ? sys.tampon_pct + " %" : null);
+  paire(dr, "marge de pile minimale", typeof sys.marge_pile_pct === "number"
+    ? sys.marge_pile_pct + " %" : null);
+  if (sys.drapeaux_sys && sys.drapeaux_sys.length)
+    paire(dr, "drapeaux SYS", sys.drapeaux_sys.join(" · "));
+
+  if (sys.battement) {
+    dr.appendChild(creer("h3", null, "BATTEMENT — COMPTEURS D'ECHANTILLONS"));
+    paire(dr, "age", nb(sys.battement.age_ms, 0) + " ms");
+    for (const [k, v] of Object.entries(sys.battement.compteurs || {}))
+      paire(dr, k, String(v));
+    if (sys.battement.drapeaux && sys.battement.drapeaux.length)
+      paire(dr, "drapeaux", sys.battement.drapeaux.join(" · "));
+  }
+  if (sys.environnement) {
+    dr.appendChild(creer("h3", null, "ENVIRONNEMENT"));
+    paire(dr, "pression", nb(sys.environnement.pression_hpa, 2) + " hPa");
+    paire(dr, "temperature", nb(sys.environnement.temperature_c, 1) + " °C");
+    paire(dr, "humidite", nb(sys.environnement.humidite_pct, 1) + " %");
+    paire(dr, "age", nb(sys.environnement.age_ms, 0) + " ms");
+    if (sys.environnement.drapeaux && sys.environnement.drapeaux.length)
+      paire(dr, "drapeaux", sys.environnement.drapeaux.join(" · "));
+  }
+
+  const l = d.liaison || {};
+  dr.appendChild(creer("h3", null, "LIAISON — COMPTEURS BRUTS"));
+  paire(dr, "trames recues", l.trames_recues);
+  paire(dr, "paquets manquants", l.paquets_manquants);
+  paire(dr, "taux de perte", typeof l.taux_perte_pmille === "number"
+    ? nb(l.taux_perte_pmille, 1) + " ‰" : "sans objet (aucune trame)");
+  paire(dr, "desordres de sequence", l.desordres_sequence);
+  paire(dr, "CRC faux", l.crc_faux);
+  paire(dr, "resynchronisations", l.resync);
+  paire(dr, "trames malformees", l.malformees);
+  paire(dr, "octets rejetes", l.octets_rejetes);
+  const inconnus = Object.entries(l.types_inconnus || {});
+  paire(dr, "types non structures", inconnus.length
+    ? inconnus.map(([k, v]) => k + " ×" + v).join(" · ")
+    : "aucun");
+  if (l.raison_rssi) dr.appendChild(creer("div", "note", "RSSI : " + l.raison_rssi));
+
+  // --- renoncements, pertes et refus — CDC ENF-306, defaut D9 -------------
+  // Ce que la carte a jete doit etre COMPTE et VISIBLE : le compter sans
+  // jamais l'afficher revient exactement au meme que ne pas compter.
+  dr.appendChild(creer("h3", null, "RENONCEMENTS, PERTES ET REFUS (ENF-306)"));
+  const diag = sys.diag;
+  if (!diag || !diag.disponible) {
+    dr.appendChild(creer("div", "avert",
+      (diag && diag.raison) || "aucune information de diagnostic recue"));
+  } else {
+    paire(dr, "releve", "t0 = " + nb(diag.t0_us / 1e6, 3) + " s", "n");
+    paire(dr, "age du releve", nb(diag.age_ms, 0) + " ms", "n");
+    for (const c of (diag.compteurs || [])) {
+      // Couleur SEMANTIQUE uniquement : un compteur non nul est signale par
+      // la meme couleur que le reste du contrat de conception (var(--caution)
+      // via .v-degrade), jamais une couleur decorative. Zero reste neutre —
+      // c'est une mesure, pas une absence.
+      const ligne = paire(dr, c.libelle + (c.unite ? " (" + c.unite + ")" : ""),
+        String(c.valeur), "n" + (c.valeur ? " v-degrade" : ""));
+      ligne.title = c.description;
+      // ⚠️ Un compteur non nul ne se lit pas qu'au survol : sa signification
+      // s'affiche en clair, immediatement en dessous.
+      if (c.valeur) dr.appendChild(creer("div", "note", c.libelle + " — " + c.description));
+    }
+  }
+}
+
+function rendreOngletEvenements(d) {
+  const g = $("tg-html"), dr = $("td-html");
+  texte($("tg-titre"), "JOURNAL DES EVENEMENTS BORD");
+  texte($("td-titre"), "ALERTES ACTIVES — DETAIL");
+  texte($("tg-info"), (d.evenements || []).length + " recents");
+  texte($("td-info"), "");
+  vide(g); vide(dr);
+
+  const t = creer("table");
+  const th = creer("tr");
+  for (const c of ["age", "evenement", "grav.", "t0 (s)", "a", "b", "seuil", "qualite"])
+    th.appendChild(creer("th", null, c));
+  t.appendChild(th);
+  for (const e of (d.evenements || [])) {
+    const tr = creer("tr");
+    tr.appendChild(creer("td", "n", duree(e.age_s)));
+    const nom = creer("td", null, e.nom + (e.inhibee ? "  [inhibee : " + e.inhibee + "]" : ""));
+    if (e.gravite >= 3) nom.style.color = "var(--warning)";
+    else if (e.gravite === 2) nom.style.color = "var(--caution)";
+    tr.appendChild(nom);
+    tr.appendChild(creer("td", "n", String(e.gravite)));
+    tr.appendChild(creer("td", "n", nb(e.t0_us / 1e6, 3)));
+    tr.appendChild(creer("td", "n", String(e.valeur_a)));
+    tr.appendChild(creer("td", "n", String(e.valeur_b)));
+    tr.appendChild(creer("td", "n", String(e.seuil)));
+    tr.appendChild(creer("td", null, (e.qualite || []).join(" ")));
+    t.appendChild(tr);
+  }
+  g.appendChild(t);
+  if (!(d.evenements || []).length)
+    g.appendChild(creer("div", "note", "aucun evenement recu depuis le demarrage"));
+  g.appendChild(creer("div", "note",
+    "a, b et seuil sont les grandeurs BRUTES portees par la trame EVT. Le "
+    + "firmware publie des faits, pas des conclusions (EF-411) : leur "
+    + "interpretation appartient a l'analyse apres run."));
+
+  const liste = (d.alertes && d.alertes.liste) ? d.alertes.liste : [];
+  if (!liste.length) dr.appendChild(creer("div", "note", "aucune alerte active"));
+  for (const a of liste) {
+    const bloc = creer("div", "alerte " + a.niveau + (a.acquittee ? " acq" : ""));
+    bloc.style.marginBottom = "6px";
+    bloc.appendChild(creer("div", "niv", a.niveau));
+    const c = creer("div");
+    c.appendChild(creer("div", "msg", a.message));
+    c.appendChild(creer("div", "cause", "CAUSE  " + a.cause));
+    c.appendChild(creer("div", "action", "ACTION  " + a.action));
+    c.appendChild(creer("div", "cause", "id " + a.id + " · source " + a.source
+      + " · cle " + a.cle));
+    bloc.appendChild(c);
+    const m = creer("div", "meta", duree(a.depuis_s));
+    bloc.appendChild(m);
+    dr.appendChild(bloc);
+  }
+}
+
+/** EF-954 : vue distincte, jamais melangee. Aucune de ces valeurs n'apparait
+ *  ailleurs dans la page, ne participe a un master warning, ni n'est tracee
+ *  sur la trajectoire ou le diagramme g-g. */
+function rendreOngletExperimental(d) {
+  const g = $("tg-html"), dr = $("td-html");
+  texte($("tg-titre"), "exp_  COMPARTIMENT EXPERIMENTAL");
+  texte($("td-titre"), "exp_  REGLES DU COMPARTIMENT");
+  const x = d.experimental || {};
+  texte($("tg-info"), (x.exp_total_trames || 0) + " trames");
+  texte($("td-info"), "");
+  vide(g); vide(dr);
+
+  g.appendChild(creer("div", "bandeau-exp", x.exp_avertissement
+    || "COMPARTIMENT EXPERIMENTAL — aucune de ces grandeurs ne doit servir a une decision."));
+
+  const t = creer("table");
+  const th = creer("tr");
+  for (const c of ["exp_type", "exp_nom", "exp_sequence", "exp_longueur_octets",
+                   "exp_recues", "exp_age_ms", "exp_drapeau", "exp_charge"]) {
+    const e = creer("th", null, c);
+    e.className = "cle-exp";
+    th.appendChild(e);
+  }
+  t.appendChild(th);
+  for (const l of (x.exp_lignes || [])) {
+    const tr = creer("tr");
+    tr.appendChild(creer("td", null, l.exp_type));
+    tr.appendChild(creer("td", null, l.exp_nom));
+    tr.appendChild(creer("td", "n", String(l.exp_sequence)));
+    tr.appendChild(creer("td", "n", String(l.exp_longueur_octets)));
+    tr.appendChild(creer("td", "n", String(l.exp_recues)));
+    tr.appendChild(creer("td", "n", nb(l.exp_age_ms, 1)));
+    const dp = creer("td", null, l.exp_drapeau);
+    dp.className = "cle-exp";
+    tr.appendChild(dp);
+    tr.appendChild(creer("td", null, l.exp_charge));
+    t.appendChild(tr);
+  }
+  g.appendChild(t);
+  if (!(x.exp_lignes || []).length)
+    g.appendChild(creer("div", "note", "aucune trame experimentale recue."));
+
+  dr.appendChild(creer("div", "bandeau-exp",
+    "Cloison unidirectionnelle (CDC §2.10). Ce qui suit est verifie, pas promis : "
+    + "le serveur route les trames sur le bit 0x80 du type, avant tout decodage."));
+  const regles = [
+    ["EF-951", "aucune fonction etablie ne consomme une sortie experimentale."],
+    ["EF-952", "toute grandeur experimentale porte le prefixe exp_, ici comme dans les exports."],
+    ["EF-953", "une fonction experimentale ne leve jamais d'alerte et ne contribue "
+             + "ni au master warning ni au master caution."],
+    ["EF-954", "vue distincte : ces valeurs ne sont sur aucun graphique etabli "
+             + "(ni trajectoire, ni diagramme g-g) et dans aucun tableau etabli."],
+    ["EF-956", "aucune sortie sans drapeau explicite."]
+  ];
+  const tRegles = creer("table");
+  for (const [code, texteRegle] of regles) {
+    const tr = creer("tr");
+    const tdCode = creer("td", "cle-exp", code);
+    tdCode.style.whiteSpace = "nowrap";
+    tr.appendChild(tdCode);
+    tr.appendChild(creer("td", null, texteRegle));
+    tRegles.appendChild(tr);
+  }
+  dr.appendChild(tRegles);
+  dr.appendChild(creer("div", "note",
+    "Les charges de exp_SPECTRE et exp_ORDRE n'ont pas de structure figee dans "
+    + "airc_trames.h : elles ne sont pas interpretees. La page affiche ce qui est "
+    + "connu — type, sequence, taille, cadence d'arrivee — et rien de plus."));
+}
+
+/* ===================================================================== *
+ *  11. Rendu general
+ * ===================================================================== */
+let rendrePlanifie = false;
+function rendre() {
+  if (rendrePlanifie) return;
+  rendrePlanifie = true;
+  requestAnimationFrame(() => { rendrePlanifie = false; rendreMaintenant(); });
+}
+
+function rendreMaintenant() {
+  const d = Etat.dernier;
+  const ageMs = Etat.tDernierSucces ? (performance.now() - Etat.tDernierSucces) : Infinity;
+  const horsLigne = !d || ageMs > SEUIL_HORS_LIGNE_MS;
+
+  document.body.classList.toggle("hors-ligne", horsLigne);
+  texte($("hl-detail"), Etat.tDernierSucces
+    ? "derniere reponse il y a " + duree(ageMs / 1000)
+      + " · " + Etat.echecs + " echec(s) · " + (Etat.derniereErreur || "attente")
+    : "aucune reponse depuis l'ouverture de la page · " + (Etat.derniereErreur || "connexion en cours"));
+
+  if (!d) {
+    rendreAlertes(null, true, ageMs === Infinity ? 0 : ageMs);
+    return;
+  }
+  rendreAlertes(d, horsLigne, ageMs === Infinity ? 0 : ageMs);
+  rendreCentre(d);
+  rendreBas(d, horsLigne, ageMs === Infinity ? 0 : ageMs);
+
+  // Un acquittement refuse par le serveur est DIT. L'alerte reste non
+  // acquittee et continue de sonner : sinon le pilote croirait l'avoir vue.
+  texte($("aide"), Etat.messageAcq || AIDE_INITIALE);
+  $("aide").style.color = Etat.messageAcq ? "var(--warning)" : "";
+
+  if (Etat.onglet === "pilote") {
+    texte($("tg-titre"), "TRAJECTOIRE");
+    texte($("td-titre"), "DIAGRAMME g-g");
+    const t = d.trajectoire || {};
+    texte($("tg-info"), (t.total || 0) + " points"
+      + (t.total > Etat.traj.length ? " · " + (t.total - Etat.traj.length) + " hors fenetre" : ""));
+    const gg = d.gg || {};
+    texte($("td-info"), gg.disponible === false ? "indisponible"
+      : (gg.points_retenus || 0) + " retenus · " + (gg.points_exclus || 0) + " exclus");
+    Traj.dessiner();
+    GG.dessiner();
+  } else if (Etat.onglet === "systeme") {
+    rendreOngletSysteme(d);
+  } else if (Etat.onglet === "evenements") {
+    rendreOngletEvenements(d);
+  } else if (Etat.onglet === "experimental") {
+    rendreOngletExperimental(d);
+  }
+}
+
+/* ===================================================================== *
+ *  12. Demarrage
+ * ===================================================================== */
+document.addEventListener("click", () => Son.armer(), {once: true});
+$("btn-son").addEventListener("click", (e) => { e.stopPropagation(); Son.armer(); });
+$("btn-acq").addEventListener("click", acquitterTout);
+for (const b of document.querySelectorAll(".onglet"))
+  b.addEventListener("click", () => choisirOnglet(b.dataset.onglet));
+
+document.addEventListener("keydown", (e) => {
+  if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
+  const k = e.key.toLowerCase();
+  if (k === "a") { acquitterTout(); e.preventDefault(); }
+  else if (k === "s") { Son.armer(); e.preventDefault(); }
+  else if (k === "1") choisirOnglet("pilote");
+  else if (k === "2") choisirOnglet("systeme");
+  else if (k === "3") choisirOnglet("evenements");
+  else if (k === "4") choisirOnglet("experimental");
+});
+
+Traj.init();
+GG.init();
+choisirOnglet((location.hash || "#pilote").slice(1));
+/* Tic local : il ne fabrique aucune valeur, il ne sert qu'a faire VIEILLIR
+   l'affichage. Sans lui, un serveur mort laisserait un ecran parfaitement
+   credible et parfaitement faux. */
+setInterval(rendre, 250);
+rendre();
+boucle();
+</script>
+</body>
+</html>

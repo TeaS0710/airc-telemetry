@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.venv-pio/
+*.egg-info/
+
+# PlatformIO
+.pio/
+.vscode/
+
+# Native builds (shared core library, tests, fuzzer)
+build/
+*.o
+*.a
+*.so
+*.su
+firmware/commun/tests/test_commun
+firmware/commun/tests/fuzz_autonome
+firmware/commun/tests/fuzz_libfuzzer
+
+# Run logs are large and stay out of git.
+# The non-regression corpus (CDC EX-09) in sim/corpus/ IS versioned on purpose.
+runs/
+*.bin
+!sim/corpus/*.bin
+
+# OS
+.DS_Store
+Thumbs.db

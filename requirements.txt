@@ -1,0 +1,4 @@
+# PC-side chain (pc/, sim/). The C core is loaded through cffi from
+# firmware/commun/libairc.so, built with `make -C firmware/commun`.
+numpy>=2.0
+cffi>=1.16
