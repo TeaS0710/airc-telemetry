@@ -25,6 +25,17 @@
 #include <stddef.h>
 #include <stdbool.h>
 
+/* ⚠️ LA CHARGE DE LA TRAME LIEN (type 0x30) EST INCLUSE ICI, PAS ECRITE ICI.
+ *  Elle est la seule charge du protocole que le vehicule n'ecrit jamais : elle
+ *  est produite par la STATION SOL, a partir de mesures du modem. Elle vit donc
+ *  dans son propre fichier — mais elle est incluse par celui-ci, pour que
+ *  quiconque possede le protocole possede aussi cette charge, sans avoir a le
+ *  savoir. Le raisonnement complet est en tete de `trame_lien.h`.
+ *
+ *  Inclus AVANT `extern "C" {` : `trame_lien.h` ouvre son propre bloc, et les
+ *  en-tetes standards n'ont ainsi pas a etre traverses en liaison C. */
+#include "trame_lien.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -143,6 +154,12 @@ typedef enum {
     AIRC_T_FROID      = 0x21,  /* trame lente */
 
     /* --- ajoute par la station sol --- */
+    /* Sa charge est definie dans `trame_lien.h` (inclus en tete de ce
+       fichier) : `AircLienEtat`, 106 octets, avec son propre numero de
+       version. Comme CHAUD et FROID, elle reste une charge LIBRE pour le
+       decodeur generique — `airc_taille_charge_attendue` rend 0 — de sorte
+       qu'un outil qui ne la connait pas la traverse proprement (EX-01) et que
+       le relais n'ait rien a re-serialiser. */
     AIRC_T_LIEN       = 0x30,  /* RSSI, SNR, pertes        — CDC EF-309 */
 
     /* --- EXPERIMENTAL — CDC §2.10, bit de poids fort a 1 --- */
@@ -577,6 +594,12 @@ AircResultat airc_deserialiser_chaud(const uint8_t *charge, uint8_t longueur,
 AircResultat airc_deserialiser_froid(const uint8_t *charge, uint8_t longueur,
                                      AircFroid *sortie);
 
+/* La charge LIEN (0x30) suit exactement la meme regle et pour les memes
+ * raisons : `airc_lien_serialiser` / `airc_lien_deserialiser`, declarees dans
+ * `trame_lien.h`. Elle est hors du dispatch, le relais la transporte sans la
+ * relire, et celui qui veut son contenu appelle explicitement le
+ * deserialiseur — qui n'existe, lui aussi, qu'a un seul endroit. */
+
 /* Convertit une vitesse du journal (mm/s, int32) vers la vitesse radio
  * (cm/s, uint16). ⚠️ CDC ENF-306 : si la valeur ne tient pas, elle est bornee
  * ET `*drapeaux` recoit AIRC_Q_HORS_BORNES. Une valeur bornee en silence
@@ -640,8 +663,93 @@ int airc_taille_charge_attendue(uint8_t type);
 
 const char *airc_nom_type(uint8_t type);
 
+/* ===========================================================================
+ *  CAUSES D'UN EVENEMENT AIRC_EVT_DEFAUT_SYS
+ *
+ *  ⚠️ CE VOCABULAIRE VIT ICI, ET C'EST LA CORRECTION DU 1er SEPTEMBRE 2026.
+ *  Il etait defini dans `firmware/vehicule/src/detections.h`, donc accessible
+ *  au SEUL vehicule. La station sol, qui recoit ces evenements et les affiche,
+ *  ne pouvait pas les nommer : elle ecrivait « DEFAUT SYS » et rien d'autre,
+ *  pour huit causes differentes. Une alarme permanente qu'on ne peut pas
+ *  nommer est une alarme qu'on finit par ignorer.
+ *
+ *  Recopier les masques cote sol aurait cree deux sources de verite pour la
+ *  meme chose — le defaut que ce noyau commun existe pour empecher. Ils sont
+ *  donc ici, ou le vehicule, la station sol et le PC lisent le meme octet.
+ *
+ *  Le masque voyage dans `valeur_a` de l'evenement.
+ * ========================================================================= */
+/* ===========================================================================
+ *  TYPE DE FIX GNSS — ET CE QUE CHACUN GARANTIT
+ *
+ *  ⚠️ CE VOCABULAIRE EXISTE PARCE QUE SON ABSENCE A FAIT EMETTRE DES
+ *  COORDONNEES SANS FIX. Le message NAV-PVT d'u-blox porte TOUJOURS des champs
+ *  de latitude et de longitude, y compris quand `fixType` vaut 0 : ce sont
+ *  alors des residus, pas une position. Le firmware les recopiait telles
+ *  quelles et annoncait « fix connu ». Releve du 2 septembre 2026, carte
+ *  immobile en interieur :
+ *      gnss : fix=0 sat=0  lat=-23492660 lon=151319010 udeg
+ *  soit une position en Australie, publiee comme si elle etait mesuree.
+ *
+ *  Valeurs u-blox (NAV-PVT, champ fixType) :
+ *      0 = pas de fix          -> AUCUNE position
+ *      1 = navigation a l'estime -> position estimee
+ *      2 = fix 2D              -> position, sans altitude fiable
+ *      3 = fix 3D              -> position complete
+ *      4 = GNSS + estime       -> position
+ *      5 = temps seul          -> AUCUNE position, seulement l'heure
+ *
+ *  ⚠️ LE CAS 5 EST LE PIEGE. « Time only » est un fix au sens du recepteur, et
+ *  un test naif `type_fix != 0` l'accepterait. Il ne porte pourtant aucune
+ *  position. C'est pour cela que ce predicat est ecrit une fois, ici, et non
+ *  redevine a chaque point d'usage.
+ * ========================================================================= */
+#define AIRC_FIX_AUCUN        0u
+#define AIRC_FIX_ESTIME       1u
+#define AIRC_FIX_2D           2u
+#define AIRC_FIX_3D           3u
+#define AIRC_FIX_GNSS_ESTIME  4u
+#define AIRC_FIX_TEMPS_SEUL   5u
+
+/* Vrai si ce type de fix porte REELLEMENT une position exploitable. */
+static inline bool airc_fix_porte_position(uint8_t type_fix)
+{
+    return (type_fix == AIRC_FIX_ESTIME)
+        || (type_fix == AIRC_FIX_2D)
+        || (type_fix == AIRC_FIX_3D)
+        || (type_fix == AIRC_FIX_GNSS_ESTIME);
+}
+
+#define AIRC_DEF_SD_ABSENTE          0x0001u
+#define AIRC_DEF_SD_SATUREE          0x0002u
+#define AIRC_DEF_SOUS_TENSION        0x0004u
+#define AIRC_DEF_CAPTEUR_MUET        0x0008u
+#define AIRC_DEF_TAMPON_SATURE       0x0010u
+#define AIRC_DEF_AUTONOMIE_BASSE     0x0020u
+#define AIRC_DEF_AUTONOMIE_INCONNUE  0x0040u
+#define AIRC_DEF_CHARGE_CPU          0x0080u
+#define AIRC_DEF_DEMANDE_MODE_PERDUE 0x0100u
+#define AIRC_DEF_BUDGET_RADIO        0x0200u
+/* ⚠️ AJOUTE LE 2 SEPTEMBRE 2026, ET IL COMBLE UN TROU QUI A DURE TOUT LE
+ * PROJET. Aucune des causes ci-dessus ne peut dire « on acquiert MOINS VITE
+ * que le capteur ne produit ». DEBORDEMENTS_FIFO compte ce qui a deborde du
+ * tampon materiel ; les dt aberrants comptent les ruptures d'horodatage ;
+ * TAMPON_SATURE compte l'anneau qui deborde. Aucun ne voit l'echantillon qui
+ * n'est JAMAIS ENTRE dans le FIFO parce que celui-ci etait gele pendant qu'on
+ * le lisait. Mesure du 2 septembre : 15 % des echantillons disparaissaient
+ * ainsi, tous les voyants au vert. Un systeme qui perd une mesure sur sept
+ * sans le dire est plus dangereux qu'un systeme en panne. */
+#define AIRC_DEF_CADENCE_DEGRADEE    0x0400u
+
+/* Nom court d'une cause, taille pour un afficheur : 10 caracteres au maximum,
+ * ce qui est la largeur de la case GRANDE de l'ecran de la station sol
+ * (`presentation.cpp`, « ! » + nom). Rend "?" pour une cause inconnue —
+ * jamais une chaine vide, qui se lirait comme « pas de cause ». */
+const char *airc_nom_cause_defaut(int32_t masque);
+
 #ifdef __cplusplus
 }
 #endif
+
 
 #endif /* AIRC_TRAMES_H */

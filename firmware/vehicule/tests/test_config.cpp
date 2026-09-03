@@ -185,7 +185,7 @@ static std::string corps_vehicule_valide()
         "[energie]\n"
         "veille_apres_s = 120\n"
         "sommeil_apres_s = 900\n"
-        "oled_hors_stand = 0\n"
+        "oled_au_stand = 1\n"
         "seuil_autonomie_pct = 20\n";
 }
 

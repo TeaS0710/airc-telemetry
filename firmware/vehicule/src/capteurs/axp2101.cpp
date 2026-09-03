@@ -314,3 +314,223 @@ const Axp2101Diag *axp2101_diag(const Axp2101 *e)
 {
     return (e != NULL) ? &e->diag : NULL;
 }
+
+/* ===========================================================================
+ *  RAILS D'ALIMENTATION — lot K3
+ *
+ *  Ces fonctions sont VOLONTAIREMENT independantes de `Axp2101` : elles
+ *  doivent tourner AVANT `axp2101_init()`, tres tot dans `demarrer()`, parce
+ *  que ce sont elles qui alimentent les organes que le reste du demarrage va
+ *  interroger. Les faire dependre de l'etat du pilote, c'est les faire
+ *  dependre de l'ordre d'initialisation — exactement ce qu'on repare ici.
+ * ========================================================================= */
+
+#define REG_DCDC_MARCHE  0x80u   /* NON UTILISE ICI — cite pour memoire      */
+#define REG_LDO_MARCHE   0x90u   /* ALDO1..4 bits 0..3, BLDO1/2 bits 4/5     */
+#define REG_ALDO1_VOLT   0x92u
+#define REG_ALDO4_VOLT   0x95u
+#define REG_BLDO1_VOLT   0x96u
+
+/* Champ de tension : 5 bits utiles, bits [7:5] en lecture seule — on les
+   PRESERVE (masque 0xE0). V_mV = 500 + N * 100, N de 0 a 30. N = 31 est
+   reserve par la fiche : on ne l'ecrit jamais. */
+#define VOLT_MASQUE_RESERVE 0xE0u
+#define VOLT_N_MAX          30u
+
+/* Delais. Aucun n'est une valeur de confort :
+   - 250 ms hors tension : c'est le delai du firmware d'usine LilyGO, et il
+     couvre largement le « au moins 1 ms sous 0,5 V » de la norme SD §6.4.1.2 ;
+   - 50 ms de montee : la norme SD §6.4.1.3 donne « 35 ms au maximum » pour la
+     montee d'une alimentation 2,7-3,6 V. */
+#define RAIL_MS_HORS_TENSION 250u
+#define RAIL_MS_MONTEE        50u
+
+typedef struct {
+    uint8_t     reg_volt;
+    uint8_t     bit_marche;
+    const char *nom;
+    const char *charge;
+} DescripteurRail;
+
+/* ⚠️ L'ORDRE SUIT L'ENUMERATION Axp2101Rail. Une assertion de compilation le
+   garde plus bas : une table et une enumeration qui se desynchronisent
+   ecriraient le bon octet dans le mauvais registre, en silence. */
+static constexpr DescripteurRail k_rails[AXP2101_NB_RAILS] = {
+    { REG_ALDO1_VOLT, 0u, "ALDO1", "QMC6310U + BME280 + ecran" },
+    { REG_ALDO4_VOLT, 3u, "ALDO4", "GNSS" },
+    { REG_BLDO1_VOLT, 4u, "BLDO1", "carte microSD" },
+};
+
+/* ⚠️ LA TABLE ET L'ENUMERATION NE PEUVENT PLUS SE DESYNCHRONISER.
+   Ces deux controles sont faits par le COMPILATEUR : ajouter un rail a
+   l'enumeration sans l'ajouter a la table, ou l'inverse, ne compile pas.
+   La seconde assertion verrouille en plus l'ORDRE — c'est elle qui compte,
+   parce qu'une table dans le desordre ecrirait le bon octet dans le mauvais
+   registre sans que rien ne le dise. */
+static_assert(sizeof k_rails / sizeof k_rails[0] == (size_t)AXP2101_NB_RAILS,
+              "k_rails et Axp2101Rail ont des tailles differentes");
+static_assert(k_rails[AXP2101_RAIL_ALDO1].reg_volt == REG_ALDO1_VOLT &&
+              k_rails[AXP2101_RAIL_ALDO4].reg_volt == REG_ALDO4_VOLT &&
+              k_rails[AXP2101_RAIL_BLDO1].reg_volt == REG_BLDO1_VOLT,
+              "k_rails n'est pas dans l'ordre de Axp2101Rail");
+
+const char *axp2101_rail_nom(Axp2101Rail rail)
+{
+    if ((unsigned)rail >= (unsigned)AXP2101_NB_RAILS) { return "?"; }
+    return k_rails[rail].nom;
+}
+
+const char *axp2101_rail_charge(Axp2101Rail rail)
+{
+    if ((unsigned)rail >= (unsigned)AXP2101_NB_RAILS) { return "?"; }
+    return k_rails[rail].charge;
+}
+
+const char *axp2101_rail_texte_echec(Axp2101RailEchec code)
+{
+    switch (code) {
+        case AXP2101_RAIL_OK:          return "ok";
+        case AXP2101_RAIL_E_CONSIGNE:  return "consigne non codable";
+        case AXP2101_RAIL_E_BUS:       return "bus I2C muet";
+        case AXP2101_RAIL_E_RELECTURE: return "RELECTURE NON CONFORME";
+        default:                       return "inconnu";
+    }
+}
+
+/* --- acces bruts, sans passer par l'etat du pilote ----------------------- */
+
+static bool rail_lire(TwoWire *bus, uint8_t adr, uint8_t reg, uint8_t *dest)
+{
+    bus->beginTransmission(adr);
+    bus->write(reg);
+    if (bus->endTransmission(false) != 0) { return false; }
+    if (bus->requestFrom((int)adr, 1, (int)true) != 1) {
+        while (bus->available() > 0) { (void)bus->read(); }
+        return false;
+    }
+    *dest = (uint8_t)bus->read();
+    return true;
+}
+
+static bool rail_ecrire(TwoWire *bus, uint8_t adr, uint8_t reg, uint8_t valeur)
+{
+    bus->beginTransmission(adr);
+    bus->write(reg);
+    bus->write(valeur);
+    return (bus->endTransmission() == 0);
+}
+
+/* Ecrit PUIS relit, et compare L'OCTET ENTIER. C'est le garde-fou n°3 de Q1 :
+   comparer seulement les bits qu'on voulait changer laisserait passer une
+   lecture-modification-ecriture qui a perdu les autres. */
+static Axp2101RailEchec rail_ecrire_et_relire(TwoWire *bus, uint8_t adr,
+                                              uint8_t reg, uint8_t valeur)
+{
+    if (!rail_ecrire(bus, adr, reg, valeur)) { return AXP2101_RAIL_E_BUS; }
+    delayMicroseconds(500);
+    uint8_t relu = 0u;
+    if (!rail_lire(bus, adr, reg, &relu)) { return AXP2101_RAIL_E_BUS; }
+    return (relu == valeur) ? AXP2101_RAIL_OK : AXP2101_RAIL_E_RELECTURE;
+}
+
+static void rail_composer_etat(uint8_t octet_volt, uint8_t octet_marche,
+                               uint8_t bit_marche, Axp2101RailEtat *etat)
+{
+    etat->lu            = true;
+    etat->octet_tension = octet_volt;
+    etat->octet_marche  = octet_marche;
+    etat->tension_mv    = (uint16_t)(500u + (uint16_t)(octet_volt & 0x1Fu) * 100u);
+    etat->allume        = ((octet_marche & (uint8_t)(1u << bit_marche)) != 0u);
+}
+
+bool axp2101_rail_relever(TwoWire *bus, uint8_t adresse,
+                          Axp2101Rail rail, Axp2101RailEtat *etat)
+{
+    if (bus == NULL || etat == NULL ||
+        (unsigned)rail >= (unsigned)AXP2101_NB_RAILS) {
+        return false;
+    }
+    /* ⚠️ `lu` a faux d'abord : si le bus se tait, l'appelant ne doit pas
+       trouver un etat d'apparence valide. Jamais de zero invente. */
+    memset(etat, 0, sizeof *etat);
+
+    uint8_t volt = 0u, marche = 0u;
+    if (!rail_lire(bus, adresse, k_rails[rail].reg_volt, &volt))  { return false; }
+    if (!rail_lire(bus, adresse, REG_LDO_MARCHE,        &marche)) { return false; }
+
+    rail_composer_etat(volt, marche, k_rails[rail].bit_marche, etat);
+    return true;
+}
+
+Axp2101RailEchec axp2101_rail_appliquer(TwoWire *bus, uint8_t adresse,
+                                        Axp2101Rail rail, uint16_t tension_mv,
+                                        bool recycler,
+                                        Axp2101RailEtat *avant,
+                                        Axp2101RailEtat *apres)
+{
+    if (avant != NULL) { memset(avant, 0, sizeof *avant); }
+    if (apres != NULL) { memset(apres, 0, sizeof *apres); }
+
+    if (bus == NULL || (unsigned)rail >= (unsigned)AXP2101_NB_RAILS) {
+        return AXP2101_RAIL_E_CONSIGNE;
+    }
+
+    /* Codage de la consigne AVANT toute ecriture. Une tension non codable doit
+       laisser le materiel EXACTEMENT dans l'etat ou on l'a trouve. */
+    if (tension_mv < 500u || tension_mv > 3500u || (tension_mv % 100u) != 0u) {
+        return AXP2101_RAIL_E_CONSIGNE;
+    }
+    const uint8_t n = (uint8_t)((tension_mv - 500u) / 100u);
+    if (n > VOLT_N_MAX) { return AXP2101_RAIL_E_CONSIGNE; }
+
+    const uint8_t reg_volt   = k_rails[rail].reg_volt;
+    const uint8_t bit_marche = k_rails[rail].bit_marche;
+    const uint8_t masque     = (uint8_t)(1u << bit_marche);
+
+    uint8_t volt0 = 0u, marche0 = 0u;
+    if (!rail_lire(bus, adresse, reg_volt,       &volt0))   { return AXP2101_RAIL_E_BUS; }
+    if (!rail_lire(bus, adresse, REG_LDO_MARCHE, &marche0)) { return AXP2101_RAIL_E_BUS; }
+    if (avant != NULL) {
+        rail_composer_etat(volt0, marche0, bit_marche, avant);
+    }
+
+    Axp2101RailEchec r;
+
+    /* 1. Couper — seulement si demande ET si le rail est effectivement allume.
+          Couper un rail deja eteint ne servirait qu'a perdre 250 ms. */
+    if (recycler && ((marche0 & masque) != 0u)) {
+        r = rail_ecrire_et_relire(bus, adresse, REG_LDO_MARCHE,
+                                  (uint8_t)(marche0 & (uint8_t)~masque));
+        if (r != AXP2101_RAIL_OK) { goto sortie; }
+        delay(RAIL_MS_HORS_TENSION);
+    }
+
+    /* 2. Regler la tension, en preservant les bits reserves [7:5]. */
+    r = rail_ecrire_et_relire(bus, adresse, reg_volt,
+                              (uint8_t)((volt0 & VOLT_MASQUE_RESERVE) | n));
+    if (r != AXP2101_RAIL_OK) { goto sortie; }
+
+    /* 3. Allumer. Relecture du registre de marche : il porte les cinq autres
+          rails, dont ceux qu'on n'a pas le droit de toucher. */
+    {
+        uint8_t marche1 = 0u;
+        if (!rail_lire(bus, adresse, REG_LDO_MARCHE, &marche1)) {
+            r = AXP2101_RAIL_E_BUS;
+            goto sortie;
+        }
+        r = rail_ecrire_et_relire(bus, adresse, REG_LDO_MARCHE,
+                                  (uint8_t)(marche1 | masque));
+        if (r != AXP2101_RAIL_OK) { goto sortie; }
+    }
+
+    /* 4. Laisser monter avant de rendre la main : l'appelant enchaine sur
+          l'ouverture d'un bus ou l'interrogation du composant. */
+    delay(RAIL_MS_MONTEE);
+
+sortie:
+    if (apres != NULL) {
+        Axp2101RailEtat fin;
+        if (axp2101_rail_relever(bus, adresse, rail, &fin)) { *apres = fin; }
+    }
+    return r;
+}

@@ -269,7 +269,12 @@ bool Journal::initialiser(Tampon& tampon,
     carte_ = carte.systeme_de_fichiers;
 
     relever_espace_libre();
-    if (octets_libres_ <= (uint64_t)config_.marge_carte_min_o) {
+    /* ⚠️ NE CONCLURE QUE SUR UNE VALEUR ETABLIE. Si le releve a echoue,
+       `octets_libres_` n'a pas ete touche et ne veut rien dire : conclure
+       « carte saturee » dessus reproduirait exactement le defaut M1, ou un
+       zero d'ignorance envoyait l'operateur vider une carte vide. */
+    if (stats_.espace_libre_connu
+        && octets_libres_ <= (uint64_t)config_.marge_carte_min_o) {
         /* ⚠️ Ce code n'est plus atteignable que sur un volume reellement
          * ouvert : « carte saturee » veut de nouveau dire carte saturee. */
         poser_defaut(DefautJournal::CARTE_SATUREE, 0u);
@@ -324,11 +329,58 @@ void Journal::relever_espace_libre()
     /* ⚠️ Appel COUTEUX : `freeClusterCount()` parcourt la table d'allocation.
      * Il est fait a l'initialisation et a la fermeture d'un run, jamais
      * pendant. Entre deux releves, l'espace libre est suivi par soustraction. */
-    const VerrouBusSpi verrou(config_);
-    const uint64_t octets_par_cluster = (uint64_t)carte_->bytesPerCluster();
-    const uint64_t libres = (uint64_t)carte_->freeClusterCount() * octets_par_cluster;
-    octets_libres_ = libres;
-    stats_.octets_libres_estimes = octets_libres_;
+    /* ⚠️ LE CHEMIN RAPIDE D'ABORD — 17 SECONDES CONTRE UNE MILLISECONDE.
+     *
+     * `freeClusterCount()` parcourt toute la table d'allocation ET RETIENT LE
+     * BUS PARTAGE pendant tout le parcours. Mesure sur une carte FAT32 de
+     * 29 Go : 17 309 313 us, contre un plafond de detention de 8 000 us. Le
+     * chiffre coincidait a six microsecondes pres avec `detention_max`, ce qui
+     * a designe ce parcours comme la totalite de la detention.
+     *
+     * ⚠️ CE N'ETAIT PAS GRAVE HIER ET CA LE DEVIENT AUJOURD'HUI. Tant que la
+     * centrale etait muette, 17 s de bus tenu au demarrage ne coutaient qu'un
+     * demarrage lent. Depuis qu'elle debite 7174 echantillons par seconde,
+     * chaque milliseconde de bus retenu vaut 43 mots de FIFO — et ce releve
+     * est la seule chose du firmware qui depasse encore son plafond.
+     *
+     * L'appelant fournit un chemin rapide (secteur FSInfo de FAT32, une
+     * lecture de 512 octets). On ne retombe sur le parcours complet que s'il
+     * n'existe pas. */
+    const int64_t t0_us = esp_timer_get_time();
+    bool     obtenu = false;
+    uint64_t libres = 0u;
+
+    if (config_.espace_libre_rapide != NULL) {
+        const VerrouBusSpi verrou(config_);
+        obtenu = config_.espace_libre_rapide(config_.ctx_espace_libre, &libres);
+    }
+
+    if (!obtenu) {
+        /* ⚠️ CHEMIN LENT, CONSERVE ET NON SUPPRIME : sans rappel fourni, ou si
+           le FSInfo est inexploitable, mieux vaut un demarrage lent qu'un
+           espace libre invente. Le cout est journalise juste apres, pour qu'il
+           ne redevienne jamais invisible. */
+        const VerrouBusSpi verrou(config_);
+        const uint64_t o_par_cluster = (uint64_t)carte_->bytesPerCluster();
+        const int32_t  n_libres      = carte_->freeClusterCount();
+        if (n_libres >= 0) {
+            libres = (uint64_t)n_libres * o_par_cluster;
+            obtenu = true;
+        }
+    }
+
+    const int64_t duree_us = esp_timer_get_time() - t0_us;
+    stats_.duree_releve_espace_us = (duree_us > 0) ? (uint32_t)duree_us : 0u;
+
+    /* ⚠️ « INCONNU » N'EST PAS « ZERO ». Confondre les deux a deja produit un
+       faux « carte saturee » sur une carte vide (defaut M1). On laisse donc
+       `octets_libres_` a sa valeur precedente et on DIT que le releve a
+       echoue ; c'est a l'appelant du controle de marge de ne pas conclure. */
+    stats_.espace_libre_connu = obtenu;
+    if (obtenu) {
+        octets_libres_ = libres;
+        stats_.octets_libres_estimes = octets_libres_;
+    }
 }
 
 bool Journal::creer_dossier_run()
@@ -1038,7 +1090,42 @@ bool Journal::fermer_run(uint64_t maintenant_us, bool fin_normale)
      * pouvoir demarrer sans qu'on ait rien a faire (CDC EF-203). */
     tampon_->armer_retention();
 
-    relever_espace_libre();
+    /* ⚠️ LA RELECTURE D'ESPACE LIBRE A ETE RETIREE D'ICI — 1er septembre 2026.
+     *
+     * Il y avait `relever_espace_libre()` a cet endroit. Le risque etait
+     * calcule depuis le 6 aout (`premier-allumage.md` §5.d, « 50 ms a
+     * plusieurs secondes ») ; il est desormais MESURE, et il est bien pire que
+     * l'estimation pessimiste :
+     *
+     *     [spi2] detention_max = 17 254 662 us   (plafond 8 000)
+     *
+     * 17,25 secondes de bus SPI partage retenu, soit 2 157 fois le plafond.
+     * La cause est `freeClusterCount()` (relever_espace_libre, plus haut) :
+     * il parcourt toute la table d'allocation d'un volume FAT32 de 29 Go.
+     *
+     * Pourquoi ICI etait le pire endroit possible : a la fermeture d'un run,
+     * les quatre taches TOURNENT ENCORE. Le coeur 1 ne peut plus lire la
+     * centrale pendant tout le parcours, et son FIFO materiel ne tient que
+     * 16 ms. On perdrait la voie inertielle entiere — et on la perdrait a la
+     * FIN du run, c'est-a-dire sur la partie qui compte le plus.
+     *
+     * ⚠️ Ce n'est pas visible aujourd'hui : `DEBORDEMENTS_FIFO = 0` UNIQUEMENT
+     * parce que le QMI8658 est muet (defaut A02) et ne remplit rien. Le jour
+     * ou A02 tombe, ce chemin devient une perte de donnees silencieuse. On le
+     * ferme AVANT, pendant qu'il est encore theorique.
+     *
+     * Ce qu'on perd en le retirant : RIEN. `octets_libres_` est tenu par
+     * soustraction a chaque ecriture (`journal.cpp`, ecrire_bloc : `-=
+     * taille_o`), et cette soustraction est EXACTE dans un cycle
+     * d'alimentation — rien d'autre que nous n'ecrit sur cette carte. La
+     * relecture ne corrigeait donc aucune derive : elle recalculait a grands
+     * frais un nombre deja juste.
+     *
+     * Le releve subsiste a l'INITIALISATION (`initialiser()`), ou il est
+     * legitime : `demarrer()` est monotache, aucune tache n'est creee, aucun
+     * echantillon ne peut etre perdu. C'est la, et seulement la, qu'on peut
+     * payer le parcours de la table — et c'est la qu'il sert, pour le controle
+     * de marge qui produit CARTE_SATUREE. */
 
     etat_ = (defaut_ == DefautJournal::AUCUN) ? EtatJournal::PRET
                                               : EtatJournal::DEFAUT;

@@ -74,6 +74,13 @@ typedef struct {
     bool     evt_connu;
     uint8_t  evt_type;
     uint8_t  evt_gravite;          /* 0 info, 1 advisory, 2 caution, 3 warning */
+    /* ⚠️ LE CHAMP QUI MANQUAIT, ET QUI RENDAIT L'ALARME MUETTE.
+       La station affichait « DEFAUT SYS » sans jamais pouvoir dire LEQUEL :
+       elle ne gardait que le type et la gravite, et jetait `valeur_a` — le
+       seul champ qui porte la cause (masque DET_DEF_* pour un DEFAUT_SYS).
+       Une alarme permanente qu'on ne peut pas nommer est une alarme qu'on
+       finit par ignorer, et c'est exactement ce qui s'est passe. */
+    int32_t  evt_valeur_a;
     uint64_t t_evt_us;
 
     bool     entete_connue;

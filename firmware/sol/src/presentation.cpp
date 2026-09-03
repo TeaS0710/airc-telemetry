@@ -370,8 +370,22 @@ void airc_presentation_composer(const AircInstantane *etat, uint64_t t_us,
         const int gravite = borner_affichage((int)etat->evt_gravite, 0, 9);
         char d[8];
         duree_courte(age_ms(t_us, etat->t_evt_us), d, sizeof d);
-        (void)snprintf(sortie->ligne[0], AIRC_ECRAN_LARGEUR, "! %s",
-                       airc_nom_evenement(etat->evt_type));
+        /* ⚠️ NOMMER LA CAUSE, PAS SEULEMENT LE TYPE — 1er septembre 2026.
+           « DEFAUT SYS » couvrait huit causes differentes et n'en designait
+           aucune : SD absente, tampon sature, autonomie inconnue, budget radio
+           s'affichaient tous a l'identique. L'operateur voyait une alarme
+           permanente qu'il ne pouvait pas lever, donc qu'il apprenait a
+           ignorer. Le masque de cause voyage dans `valeur_a` ; la station le
+           jetait. Il est desormais conserve, et le nom vient du noyau commun
+           — meme vocabulaire pour le vehicule qui emet et la station qui
+           affiche. */
+        if (etat->evt_type == AIRC_EVT_DEFAUT_SYS) {
+            (void)snprintf(sortie->ligne[0], AIRC_ECRAN_LARGEUR, "! %s",
+                           airc_nom_cause_defaut(etat->evt_valeur_a));
+        } else {
+            (void)snprintf(sortie->ligne[0], AIRC_ECRAN_LARGEUR, "! %s",
+                           airc_nom_evenement(etat->evt_type));
+        }
         (void)snprintf(sortie->ligne[1], AIRC_ECRAN_LARGEUR, "G%d %s",
                        gravite, d);
         sortie->cascade_actif  = true;

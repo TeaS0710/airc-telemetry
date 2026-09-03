@@ -1749,12 +1749,22 @@ static void t10_defauts(void)
           [](EtatMateriel *m){ m->tension_mv = 3100u; } },
         { "capteur muet", DET_DEF_CAPTEUR_MUET, 0x0005, 0, 3u,
           [](EtatMateriel *m){ m->sources_muettes = 0x0005u; } },
+        /* ⚠️ `run_ouvert` EST DESORMAIS NECESSAIRE, et c'est le correctif du
+           2 septembre 2026. Le tampon est un anneau de PRE-DECLENCHEMENT : au
+           stand, sans run, il se remplit puis tourne en ecrasant le plus
+           ancien — c'est sa fonction. Ne declencher que pendant un run est ce
+           qui distingue « sature » de « anneau qui tourne normalement ».
+           Le cas negatif est verifie juste apres cette table. */
         { "tampon sature", DET_DEF_TAMPON_SATURE, 85, 80, 2u,
-          [](EtatMateriel *m){ m->tampon_remplissage_pct = 85u; } },
+          [](EtatMateriel *m){ m->tampon_remplissage_pct = 85u;
+                               m->run_ouvert = true; } },
         { "autonomie basse", DET_DEF_AUTONOMIE_BASSE, 10, 20, 2u,
           [](EtatMateriel *m){ m->autonomie_pct = 10u; } },
         { "autonomie inconnue", DET_DEF_AUTONOMIE_INCONNUE, 0, 0, 1u,
-          [](EtatMateriel *m){ m->autonomie_valide = false; } },
+            /* ⚠️ `batterie_presente` est desormais NECESSAIRE : sans batterie,
+               l'autonomie n'est pas inconnue, elle est SANS OBJET. Le cas
+               negatif est verifie juste apres cette table. */
+          [](EtatMateriel *m){ m->autonomie_valide = false; m->batterie_presente = true; } },
         { "charge CPU", DET_DEF_CHARGE_CPU, 55, 30, 1u,
           [](EtatMateriel *m){ m->charge_cpu_pct = 55u; } }
     };
@@ -1800,6 +1810,43 @@ static void t10_defauts(void)
         if (ret != NULL) verifier_i32((int32_t)ret->gravite, 0, "retour = info");
     }
 
+    /* ⚠️ LE CAS QUI MANQUAIT, ET DONT L'ABSENCE A LAISSE PASSER UNE FAUSSE
+       ALARME PENDANT TOUT LE DEVELOPPEMENT.
+       La table ci-dessus prouve que le defaut se DECLENCHE quand il doit. Elle
+       ne prouvait nulle part qu'il NE se declenche PAS quand il ne doit pas —
+       et c'est pourtant la moitie du contrat d'une alarme. Un tampon a 99 % au
+       STAND, sans run ouvert, est un anneau de pre-declenchement qui tourne :
+       aucune alarme ne doit sortir. Mesure qui l'a designe : au stand, le
+       tampon franchissait 80 % apres douze minutes avec zero echantillon
+       perdu, et l'alarme restait levee pour toujours. */
+    {
+        Detections d; DetectionsReglages r0; detections_reglages_defaut(&r0);
+        MotifReglageDetection mm;
+        (void)detections_init(&d, &r0, &mm);
+        uint64_t t = 1000000u;
+        EtatMateriel m; materiel_sain(&m);
+        m.tampon_remplissage_pct = 99u;   /* presque plein */
+        m.run_ouvert             = false; /* mais AUCUN run : anneau qui tourne */
+        Recolte r;
+        for (unsigned k = 0; k < 20u; ++k) {
+            detections_maj_systeme(&d, t, &m); t += 1000000u;
+        }
+        recolter(&d, &r);
+        verifier(trouver_defaut(&r, DET_DEF_TAMPON_SATURE, 1u) == NULL,
+                 "tampon a 99 % SANS run : aucune alarme — c'est un anneau de "
+                 "pre-declenchement qui fait son travail");
+
+        /* Et des qu'un run s'ouvre sur le meme remplissage, l'alarme sort. */
+        m.run_ouvert = true;
+        for (unsigned k = 0; k < 8u; ++k) {
+            detections_maj_systeme(&d, t, &m); t += 1000000u;
+        }
+        recolter(&d, &r);
+        verifier(trouver_defaut(&r, DET_DEF_TAMPON_SATURE, 1u) != NULL,
+                 "meme remplissage, run ouvert : l'alarme sort — la saturation "
+                 "reelle reste couverte");
+    }
+
     /* --- 10c. NEGATIF : un creux de tension isole ------------------------ *
      * Un pic de courant moteur fait plonger la tension pendant un
      * echantillon. Ce n'est pas une sous-tension. */
@@ -1825,13 +1872,36 @@ static void t10_defauts(void)
         Detections d;
         monter(&d, ETAT_ARME);
         EtatMateriel m; materiel_sain(&m);
-        m.autonomie_valide = false;
-        m.autonomie_pct    = 0u;      /* 0 %, mais INVALIDE */
+        m.autonomie_valide  = false;
+        m.autonomie_pct     = 0u;      /* 0 %, mais INVALIDE */
+        m.batterie_presente = true;    /* une batterie EST la : ne pas savoir compte */
         uint64_t t = 1000000;
         for (unsigned i = 0; i < N_CONF_LENTE; ++i) { detections_maj_systeme(&d, t, &m); t += 1000000u; }
         Recolte r; recolter(&d, &r);
         verifier(trouver_defaut(&r, DET_DEF_AUTONOMIE_INCONNUE, 1u) != NULL,
-                 "EF-406 : autonomie invalide -> DEFAUT « inconnue »");
+                 "EF-406 : batterie presente + autonomie invalide -> DEFAUT « inconnue »");
+
+        /* ⚠️ LE CAS SYMETRIQUE, ET C'EST LE CORRECTIF DU 2 SEPTEMBRE. Sans
+           batterie, l'autonomie n'est pas inconnue : elle est SANS OBJET. Le
+           defaut levait une alarme permanente sur un banc alimente en USB,
+           que rien ne pouvait faire retomber. Se taire est ici la bonne
+           reponse — et l'alarme revient intacte des qu'une batterie est la,
+           ce que la verification precedente etablit. */
+        Detections d2; DetectionsReglages rg2; detections_reglages_defaut(&rg2);
+        MotifReglageDetection mm2;
+        (void)detections_init(&d2, &rg2, &mm2);
+        monter(&d2, ETAT_ARME);
+        EtatMateriel sans; materiel_sain(&sans);
+        sans.autonomie_valide  = false;
+        sans.batterie_presente = false;   /* aucune batterie : rien a estimer */
+        uint64_t t2 = 1000000;
+        for (unsigned i = 0; i < N_CONF_LENTE + 4u; ++i) {
+            detections_maj_systeme(&d2, t2, &sans); t2 += 1000000u;
+        }
+        Recolte r2; recolter(&d2, &r2);
+        verifier(trouver_defaut(&r2, DET_DEF_AUTONOMIE_INCONNUE, 1u) == NULL,
+                 "sans batterie : AUCUNE alarme d'autonomie — elle est sans "
+                 "objet, pas inconnue");
         verifier(trouver_defaut(&r, DET_DEF_AUTONOMIE_BASSE, 1u) == NULL,
                  "ENF-306 : et surtout PAS « autonomie basse » — un 0 % invalide "
                  "n'est pas un 0 % mesure");

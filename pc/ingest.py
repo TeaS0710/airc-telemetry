@@ -59,8 +59,10 @@ from typing import Callable, Protocol
 
 try:                                   # execute en module d'un paquet
     from . import protocole            # type: ignore[attr-defined]
+    from . import cobs                 # type: ignore[attr-defined]
 except ImportError:                    # execute en script depuis pc/
     import protocole                   # type: ignore[no-redef]
+    import cobs                        # type: ignore[no-redef]
 
 
 # ===========================================================================
@@ -122,6 +124,15 @@ class ConfigIngestion:
 
     # --- file vers le dashboard -------------------------------------------
     taille_file: int = 8192
+
+    # ⚠️ VRAI PAR DEFAUT, parce que la source normale de ce programme est le
+    # pont USB de la station sol, et que CDC IF-02 impose COBS sur ce lien.
+    # A mettre a FAUX pour rejouer un flux DEJA decapsule — mais pas pour
+    # relire un `sol.bin`, qui est enregistre encadre, tel qu'arrive au cable.
+    # Le mauvais reglage est immediatement visible : sans decapsulation d'un
+    # flux COBS, 100 % des trames tombent en CRC faux ; avec decapsulation
+    # d'un flux qui n'en a pas, aucun bloc n'est jamais livre.
+    encadrement_cobs: bool = True
     """8192 trames. Cote sol le flux condense tourne autour de 30 trames/s
     (EF-302a : etat >= 25 Hz + trame lente >= 5 Hz), soit ~4,5 minutes de
     marge si le dashboard se fige. Au-dela, ce n'est plus un ralentissement
@@ -876,6 +887,15 @@ class Ingesteur:
         self._source = source
         self._config = config
         self._analyseur = protocole.Analyseur()
+        # ⚠️ DECAPSULATION COBS — VOIR pc/cobs.py POUR L'HISTOIRE COMPLETE.
+        # CDC IF-02 impose que le pont USB de la station sol encadre en COBS.
+        # Cette etape manquait : l'analyseur recevait les octets encadres et
+        # rejetait 100 % des trames en CRC faux. Mesure du 2 septembre 2026,
+        # les deux cartes alimentees : trames_ok=0, crc_faux=152. Avec la
+        # decapsulation : crc_faux=0, 152 blocs livres, 76 FROID + 76 LIEN.
+        # L'ecart etait connu et ecrit dans firmware/sol/src/pont_usb.h ; il
+        # n'avait jamais ete comble.
+        self._cobs = cobs.DecodeurCobs() if config.encadrement_cobs else None
         self._base_temps = BaseTempsVehicule()
         self._lien = SuiviLien(config)
         self.file = FileTrames(config.taille_file)
@@ -993,11 +1013,21 @@ class Ingesteur:
 
         self._ecrire_brut(morceau, t_utc)
 
+        # ⚠️ LE FLUX BRUT EST ECRIT AVANT DECAPSULATION, ET C'EST VOULU :
+        # `sol.bin` doit contenir ce qui est ARRIVE SUR LE CABLE, pas ce que
+        # ce programme a cru comprendre. Une regression du decodeur se
+        # rejouerait alors sur l'enregistrement d'origine.
+        if self._cobs is not None:
+            morceaux = self._cobs.alimenter(morceau)
+        else:
+            morceaux = [morceau]
+
         recues: list[TrameRecue] = []
-        for trame, resultat in self._analyseur.alimenter(morceau):
-            recue = self._traiter_trame(trame, int(resultat), t_utc, t_mono)
-            recues.append(recue)
-            self.file.deposer(recue)
+        for bloc in morceaux:
+            for trame, resultat in self._analyseur.alimenter(bloc):
+                recue = self._traiter_trame(trame, int(resultat), t_utc, t_mono)
+                recues.append(recue)
+                self.file.deposer(recue)
         return recues
 
     def _ecrire_brut(self, morceau: bytes, t_utc_ns: int) -> None:
@@ -1283,6 +1313,7 @@ def _auto_verification() -> None:
     with tempfile.TemporaryDirectory() as rep:
         rep = Path(rep)
         config = ConfigIngestion(
+            encadrement_cobs=False,
             chemin_sol_bin=rep / "sol.bin",
             chemin_journal_reception=rep / "sol.reception.txt",
             taille_file=4,
@@ -1363,7 +1394,8 @@ def _auto_verification() -> None:
 
     # -- horodatages : les DEUX sont conserves, la latence en decoule --------
     with tempfile.TemporaryDirectory() as rep2:
-        config2 = ConfigIngestion(chemin_sol_bin=Path(rep2) / "sol.bin")
+        config2 = ConfigIngestion(chemin_sol_bin=Path(rep2) / "sol.bin",
+                                  encadrement_cobs=False)
         ing2 = Ingesteur(SourceMemoire(b""), config2)
 
         # Avant l'en-tete : pas d'origine, donc PAS de temps absolu ni de
@@ -1397,7 +1429,8 @@ def _auto_verification() -> None:
 
     # -- debordement du compteur 32 bits ------------------------------------
     with tempfile.TemporaryDirectory() as rep3:
-        config3 = ConfigIngestion(chemin_sol_bin=Path(rep3) / "sol.bin")
+        config3 = ConfigIngestion(chemin_sol_bin=Path(rep3) / "sol.bin",
+                                  encadrement_cobs=False)
         ing3 = Ingesteur(SourceMemoire(b""), config3)
         ing3.traiter_octets(_trame_entete(0, origine))
         ing3.traiter_octets(_trame_gnss(1, 4_200_000_000))     # ~70 min
@@ -1408,6 +1441,7 @@ def _auto_verification() -> None:
 
     # -- silence radio et EF-255 --------------------------------------------
     config4 = ConfigIngestion(chemin_sol_bin=Path("/dev/null"),
+                               encadrement_cobs=False,
                               mode_radio_suppose=MODE_CLASSIQUE)
     suivi = SuiviLien(config4)
     t0 = 100 * 10**9
@@ -1447,7 +1481,8 @@ def _auto_verification() -> None:
 
     with tempfile.TemporaryDirectory() as repl:
         # Sans decodeur : la charge n'est PAS interpretee, RSSI reste None.
-        cfg_sans = ConfigIngestion(chemin_sol_bin=Path(repl) / "sol.bin")
+        cfg_sans = ConfigIngestion(chemin_sol_bin=Path(repl) / "sol.bin",
+                                   encadrement_cobs=False)
         ing_sans = Ingesteur(SourceMemoire(b""), cfg_sans)
         [recue] = ing_sans.traiter_octets(trame_lien)
         assert recue.resultat == protocole.TYPE_INCONNU  # EX-01, pas une erreur
@@ -1466,6 +1501,7 @@ def _auto_verification() -> None:
             return MesureLien(rssi_dbm=float(rssi), snr_db=float(charge[2]))
 
         cfg_avec = ConfigIngestion(chemin_sol_bin=Path(repl) / "sol2.bin",
+                               encadrement_cobs=False,
                                    decodeur_lien=_decodeur)
         ing_avec = Ingesteur(SourceMemoire(b""), cfg_avec)
         ing_avec.traiter_octets(trame_lien)
@@ -1486,7 +1522,8 @@ def _auto_verification() -> None:
             _trame_gnss(i, i * 100_000) for i in range(1, 21))
         (rep5 / "entree.bin").write_bytes(flux5)
 
-        config5 = ConfigIngestion(chemin_sol_bin=rep5 / "sol.bin")
+        config5 = ConfigIngestion(chemin_sol_bin=rep5 / "sol.bin",
+                                  encadrement_cobs=False)
         source5 = ouvrir_source(rep5 / "entree.bin", config5)
         with Ingesteur(source5, config5) as ing5:
             assert ing5.attendre_fin(5.0), "le fil de lecture doit se terminer"
@@ -1513,6 +1550,7 @@ def _auto_verification() -> None:
         with tempfile.TemporaryDirectory() as rep6:
             rep6 = Path(rep6)
             config6 = ConfigIngestion(chemin_sol_bin=rep6 / "sol.bin",
+                                  encadrement_cobs=False,
                                       delai_lecture_s=0.01)
             source6 = ouvrir_source(os.ttyname(esclave), config6)
             flux6 = (_trame_entete(0, origine)
@@ -1520,10 +1558,50 @@ def _auto_verification() -> None:
                      + b"\x0d\x0a\x03\x1a\xff")   # octets pieges par un tty
             with Ingesteur(source6, config6) as ing6:
                 os.write(maitre, flux6)
+                # La boucle d'attente reste NECESSAIRE : sans elle, `arreter()`
+                # poserait `_arret` avant meme que le pty ait rendu ses octets
+                # et `_boucle` sortirait sans les avoir lus. Elle attend donc
+                # que les octets soient ARRIVES -- rien de plus.
                 fin = time.monotonic() + 3.0
                 while ing6.stats.octets_lus < len(flux6) and time.monotonic() < fin:
                     time.sleep(0.01)
-                stats6 = ing6.stats
+                # Le depassement du delai doit se nommer lui-meme (ENF-306).
+                # Sinon un pty reellement muet se deguiserait en echec
+                # incomprehensible sur `trames_livrees`, plus bas.
+                assert ing6.stats.octets_lus == len(flux6), (
+                    "le pty n'a pas rendu les octets dans le delai de 3 s : "
+                    f"{ing6.stats.octets_lus}/{len(flux6)}")
+
+            # ⚠️ `octets_lus` NE DIT RIEN DES TRAMES, ET L'INSTANTANE SE PREND
+            # DONC HORS DU `with`. Ce compteur est incremente en tete de
+            # `traiter_octets`, par `_ecrire_brut`, c'est-a-dire AVANT
+            # `_analyseur.alimenter` et AVANT `file.deposer` : il signifie
+            # « octets arrives du cable », jamais « trames decodees ». Attendre
+            # sur lui puis photographier `trames_livrees`, `trames_par_type` ou
+            # `nb_latences_negatives` DANS le `with` est une course : la photo
+            # tombe dans la fenetre qui separe l'increment du premier depot.
+            # Ici la course etait de surcroit AMORCEE : pyserial fait attendre
+            # `read()` jusqu'au bout de `delai_lecture_s` meme quand les octets
+            # sont deja la, ce qui met le fil de lecture en phase avec le
+            # `sleep(0.01)` ci-dessus ; le sondage gagnant tombe alors a une
+            # fraction de milliseconde de l'increment, en plein dans la
+            # fenetre. C'est ce qui rendait ce banc capricieux SELON LA
+            # MACHINE : vert sur le chemin sans pyserial, rouge par
+            # intermittence avec (6 echecs sur 40 passes mesures sur ce poste
+            # avant correction, toujours sur `trames_livrees`). Sans pyserial
+            # le defaut n'est pas ABSENT, seulement rarement touche : en
+            # elargissant la fenetre a 200 ms, le banc d'avant echouait 3 fois
+            # sur 3 sur LES DEUX chemins de source.
+            # La sortie du `with` appelle `arreter()`, donc `join()`. Comme
+            # `_boucle` ne teste `_arret` qu'en HAUT de boucle, le morceau deja
+            # lu est traite JUSQU'AU BOUT avant que le fil ne sorte. Apres le
+            # join, plus aucun fil ne peut toucher un compteur : l'instantane
+            # est fige par construction, pas par un delai d'attente.
+            assert not any(f.name == "ingest-sol" and f.is_alive()
+                           for f in threading.enumerate()), \
+                "un fil de lecture a survecu a arreter() : l'instantane " \
+                "n'est pas fige, les compteurs peuvent encore bouger"
+            stats6 = ing6.stats
             assert stats6.octets_lus == len(flux6), stats6.octets_lus
             assert (rep6 / "sol.bin").read_bytes() == flux6, \
                 "le mode brut du tty doit laisser passer le binaire intact"

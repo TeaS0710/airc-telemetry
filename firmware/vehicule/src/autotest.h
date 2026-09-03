@@ -139,7 +139,29 @@ extern "C" {
  *  composant ne repond pas, la question de la valeur attendue ne se pose meme
  *  pas : on ne choisit pas la reference d'une comparaison qui n'a pas lieu.
  * ------------------------------------------------------------------------- */
-#define AUTOTEST_QMI8658_ID_ATTENDU  0x7Cu
+/* ⚠️ RELACHEE A 0x05 LE 1er SEPTEMBRE 2026 — la condition posee ci-dessus est
+ * remplie. Ce bloc disait : « elle ne le sera que le jour ou une MESURE aura
+ * montre 0x05 au registre 0x00 ». La mesure existe :
+ *
+ *   [diag imu] ordre  LSB MODE0  r00=0x05  r01=0x7C
+ *   [diag imu] ordre  LSB MODE3  r00=0x05  r01=0x7C
+ *
+ * WHO_AM_I = 0x05 et REVISION_ID = 0x7C (rev A), les deux valeurs exactes de
+ * la fiche QST, sur deux registres independants et dans deux modes.
+ *
+ * ⚠️ ET LE 0x3E EST EXPLIQUE, ce que ce bloc declarait ouvert : il naissait de
+ * DEUX defauts superposes, l'un et l'autre invisibles seuls.
+ *   1. L'ORDRE DES BITS. Le firmware parlait MSB d'abord, le composant repond
+ *      LSB d'abord. 0x3E est le MIROIR binaire de 0x7C — et non « 0x7C >> 1 »,
+ *      la coincidence arithmetique notee le 6 aout, qui pointait vers une
+ *      phase d'horloge et envoyait donc chercher au mauvais endroit.
+ *   2. LA PREMIERE LECTURE. Le premier acces apres mise sous tension ou reset
+ *      rend un octet faux ; toutes les suivantes sont bonnes. Voir la lecture
+ *      a vide de `capteurs/qmi8658.cpp`.
+ *
+ * La comparaison porte desormais sur un WHO_AM_I, pas sur une revision — ce
+ * que le bloc ci-dessus reclamait depuis le debut. */
+#define AUTOTEST_QMI8658_ID_ATTENDU  0x05u
 
 /* Faits de fiche technique, cites pour que la capture soit relisible sans le
  * document sous les yeux. Aucun d'eux n'est le critere d'aujourd'hui. */

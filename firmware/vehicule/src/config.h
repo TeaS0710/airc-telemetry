@@ -204,7 +204,14 @@ typedef struct {
     /* [energie] */
     int32_t veille_apres_s;
     int32_t sommeil_apres_s;
-    int32_t oled_hors_stand;      /* 0 / 1 — EF-258                          */
+    /* ⚠️ RENOMME LE 1er SEPTEMBRE 2026, c'etait `oled_hors_stand`.
+       L'ancien nom decrivait le comportement HORS stand ; la cle commande en
+       realite l'ecran AU stand — et comme la table des politiques interdit
+       deja l'ecran partout ailleurs, c'est le seul endroit ou elle agit.
+       Un nom qui designe l'inverse de son effet est la faute que ce projet
+       combat, appliquee a un fichier de configuration.
+       1 = ecran allume au stand · 0 = ecran eteint en permanence. */
+    int32_t oled_au_stand;        /* 0 / 1 — EF-258                          */
     int32_t seuil_autonomie_pct;  /* EF-257                                  */
 } ConfigVehicule;
 

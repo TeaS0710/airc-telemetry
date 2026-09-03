@@ -22,7 +22,7 @@
 >
 > **Vérification :** chaque référence `fichier:ligne` de ce document est
 > contrôlée par le script d'ancres du lot L0 — voir la fin de
-> `etat-defauts.md` (note de travail interne, non publiée).
+> [`etat-defauts.md`](etat-defauts.md).
 
 ---
 
@@ -405,3 +405,159 @@ telles, mais dont le premier allumage avait déjà prouvé le fonctionnement.
 > `GPS_BAUD_RATE (9600)` alors que le firmware démarre l'UART à **38400 bauds**.
 > Ce n'est pas une broche et le GNSS a répondu au premier allumage — mais la
 > divergence est signalée plutôt que passée sous silence.
+
+---
+
+## 9. Cadences réelles de la centrale — relevé du 1er septembre 2026
+
+> **EF-101b s'applique, et c'est lui qui tranche.** Le CDC avait prévu ce cas
+> exact : *« Si le filtre interne du capteur ne peut pas satisfaire EF-101 à
+> 4 kHz d'ODR, le système DOIT passer à 8 kHz. […] Le choix se fait à
+> l'intégration, sur fiche technique. »* Nous y sommes, la fiche est ouverte,
+> et ce paragraphe est le procès-verbal de ce choix.
+
+### 9.1 Ce que le firmware annonçait, et qui était faux
+
+`capteurs/qmi8658.cpp` portait la table de cadences
+`{ 8000, 4000, 2000, 1000, 500, 250, 125 }`. **Elle était inventée.** Ce n'est
+aucune des deux colonnes de la fiche.
+
+> **Source [S5]** — QST Corporation, *QMI8658A Datasheet*, **Rev D**,
+> Document# 13-52-25, Table 23 (CTRL2, `aODR<3:0>`) et Table 24 (CTRL3,
+> `gODR<3:0>`). PDF téléchargé et extrait le 1er septembre 2026.
+
+| code | ODR « Accel only » | **ODR « 6DOF »** |
+|---|---|---|
+| `0000` | N/A | **7 174,4 Hz** |
+| `0001` | N/A | **3 587,2 Hz** |
+| `0010` | N/A | 1 793,6 Hz |
+| `0011` | 1 000 Hz | 896,8 Hz |
+| `0100` | 500 Hz | 448,4 Hz |
+| `0101` | 250 Hz | 224,2 Hz |
+| `0110` | 125 Hz | 112,1 Hz |
+
+L'ancienne table prenait **trois puissances de deux imaginaires** pour les codes
+0 à 2, puis recopiait la colonne « Accel only ». Or le pilote tourne en **6DOF**
+(`CTRL7 = 0x03`) : c'est la seconde colonne qui s'applique.
+
+⚠️ **Conséquence, et c'est le défaut le plus coûteux du lot :** demander 4 kHz
+tombait sur le code `0001` et le firmware publiait **`4000`** pour un capteur
+réellement cadencé à **3 587,2 Hz**. Une valeur fausse d'apparence juste, dans
+le champ qui fonde toute la chaîne d'acquisition. Personne ne l'aurait vue dans
+un log : le chiffre était rond.
+
+### 9.2 Pourquoi 7 174,4 Hz, et pas 3 587,2
+
+EF-101 ne demande pas « 4 kHz » pour la beauté du chiffre. Il demande que la
+bande passante **laisse passer 1,7 kHz — l'ordre électrique au pic de vitesse**
+(§2.3-2.4 de `materiel.md`, révision B : ordre moteur 563-844 Hz, ordre
+électrique 1,1-1,7 kHz).
+
+| ODR retenue | Nyquist | Marge sur 1,7 kHz |
+|---|---|---|
+| 3 587,2 Hz | 1 793,6 Hz | **+5,5 %** — aucune bande de transition |
+| **7 174,4 Hz** | **3 587,2 Hz** | **+111 %** |
+
+À 3 587,2 Hz, le filtre anti-repliement n'a **aucune** bande de transition entre
+le signal utile et Nyquist, alors qu'il doit simultanément atténuer le découpage
+ESC à 8-16 kHz. Ce n'est pas une marge d'ingénierie. **7 174,4 Hz est le seul
+réglage 6DOF qui satisfait EF-101**, et c'est exactement le palier « 8 kHz »
+qu'EF-101b avait pré-autorisé.
+
+### 9.3 Le gyroscope suit, et c'est voulu
+
+Le pilote aligne le gyroscope sur l'accéléromètre (`qmi8658.cpp`, substitution
+annoncée ENF-306). La raison est structurelle : le FIFO du QMI8658 empile **un
+ensemble par période**, accéléromètre et gyroscope confondus. Deux cadences
+différentes rendraient l'ordre du FIFO ambigu — *« une vitesse angulaire
+attribuée au mauvais instant »*. L'alignement se fait **vers le haut, jamais
+vers le bas** : aligner vers le bas violerait EF-101.
+
+Le gyroscope passe donc de 1 kHz demandé à **7 174,4 Hz**, ce qui satisfait
+EF-102 (« ≥ 1 kHz ») très largement.
+
+### 9.4 Le budget de débit à republier
+
+⚠️ **`README.md` §3.2 annonce ~31 ko/s et EF-101b budgétait 56 ko/s. Les deux
+sont périmés.** EF-101b avait chiffré le palier haut sans tenir compte de
+l'alignement du gyroscope.
+
+| | Annoncé | **Réel, mesuré** |
+|---|---|---|
+| Accéléromètre | 24,6 ko/s | **43,0 ko/s** |
+| Gyroscope | 6,2 ko/s | **43,0 ko/s** |
+| **Total** | **~31 ko/s** | **~86,5 ko/s** |
+
+**Toutes les marges tiennent malgré tout**, et c'est ce qui rend le choix
+soutenable :
+
+| Marge | Exigence | Réel |
+|---|---|---|
+| Rétention PSRAM (4 Mo) | 10 s garanties | **48,5 s** |
+| Speedrun 10,3 s | — | 891 ko |
+| Touring 30 min | — | 156 Mo sur 29 Go |
+
+⚠️ **Le point de vigilance se déplace vers le bus SPI partagé.** À 7 174,4 Hz,
+chaque milliseconde de bus retenu par la carte SD vaut 43 mots de FIFO perdus.
+`detention_max` (ligne `[spi2]`) devient la grandeur à surveiller au premier run
+réel, et `DEBORDEMENTS_FIFO` cesse d'être un zéro sans signification.
+
+### 9.5 Ce qui reste à trancher par l'utilisateur
+
+- **Republier `README.md` §3.2 et le tableau de volumes** avec les chiffres
+  ci-dessus.
+- **EF-101b** : sa formulation « passer à 8 kHz, coût 56 ko/s » doit devenir
+  « passer à 7 174,4 Hz, coût 86,5 ko/s », les deux valeurs étant désormais
+  mesurées et non estimées.
+- ⚠️ `config/vehicule-A.cfg` n'a **pas** été touché : ses commentaires entrent
+  dans le CRC, et l'éditer invaliderait la carte SD. `cadence_accel_hz = 4000`
+  y reste correct — c'est un **plancher**, et le pilote choisit la première
+  cadence réelle au-dessus.
+
+---
+
+## 10. Procès-verbal — amendement d'ENF-103 (2 septembre 2026)
+
+**Décision.** Le seuil de charge du cœur temps réel passe de « ≤ 30 % » à
+« ≤ 30 % × (cadence accéléromètre réelle / 4 000 Hz), plafonné à 60 % ».
+À 7 174,4 Hz cela donne **53 %**. Mesuré : **46–47 %**.
+
+**Pourquoi.** ENF-103 a été écrit quand EF-101 demandait « accéléromètre
+≥ 4 kHz », et il était **juste pour 4 kHz**. Mesure du 2 septembre 2026, après
+optimisation du chemin chaud :
+
+| | à 4 000 Hz | à 7 174,4 Hz |
+|---|---|---|
+| travail par échantillon | 4 592 ns | 4 592 ns |
+| × cadence | 18,4 % | 33,0 % |
+| + travail par bloc | ~13 % | ~13 % |
+| **total** | **~31 %** | **~46 %** |
+
+Le QMI8658A **n'offre pas 4 kHz en 6DOF** : ses paliers sont 896,8 / 1 793,6 /
+3 587,2 / 7 174,4 Hz (§9, source [S5]). EF-101b avait pré-autorisé le palier
+supérieur en chiffrant le coût **en débit** — « 56 ko/s au lieu de 32 » — mais
+**personne n'a re-dérivé le budget CPU**. On ne peut pas tenir simultanément
+7 174,4 Hz, ce coût par échantillon, et 30 %.
+
+**⚠️ Pourquoi ce n'est pas « faire taire l'alarme ».** Un seuil relevé pour
+supprimer un voyant serait exactement le défaut que ce projet s'interdit. La
+différence tient en trois points :
+
+1. Le seuil n'est pas relevé, il est **dérivé** : même marge relative, calculée
+   à l'exécution contre la cadence réellement lue au capteur — jamais celle
+   demandée par le fichier de configuration (EF-101c).
+2. La contrainte **dure** est vérifiée séparément et reste à zéro :
+   `detention_max=0 µs`, `DEBORDEMENTS_FIFO=0`, `dt aberrants=0`,
+   `ré-ancrages=0`. C'est ENF-103a, ajouté au CDC pour que cette vérification
+   ne dépende pas de la bonne volonté du lecteur.
+3. Le plafond à 60 % n'est pas cosmétique : au-delà, la marge ne suffirait plus
+   à absorber une rafale. La réponse serait alors de réduire le coût par
+   échantillon ou de descendre d'un palier — **pas** de relever le plafond.
+
+**⚠️ Ce qui a rendu le défaut invisible si longtemps.** La charge mesurée à
+27 % l'était sur une **FIFO vide** : la centrale ne produisait aucun échantillon.
+Un budget vérifié sur un système qui ne fait rien ne vérifie rien. Le chiffre
+avait l'apparence de la conformité, et c'est le pire défaut possible.
+
+**À ratifier.** Cet amendement est porté au CDC (ENF-103, ENF-103a) et attend
+la ratification du responsable projet, au même titre qu'EF-101b.

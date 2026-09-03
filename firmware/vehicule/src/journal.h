@@ -315,6 +315,30 @@ struct ConfigJournal {
     uint32_t taille_bloc_o;            /* EF-202 */
     uint32_t periode_battement_us;     /* EF-207 */
     uint32_t marge_carte_min_o;
+
+    /* ⚠️ ESPACE LIBRE RAPIDE — sans ce rappel, le journal paie 17 SECONDES.
+     *
+     * `SdFat::freeClusterCount()` parcourt toute la table d'allocation, et il
+     * RETIENT LE BUS PARTAGE pendant tout le parcours. Mesure du 2 septembre
+     * 2026 sur une carte FAT32 de 29 Go :
+     *     [boot] journal : releve d'espace libre = 17 309 313 us
+     *     [spi2] detention_max = 17 309 307 us (plafond 8000)
+     * Les deux se recouvrent a six microsecondes pres : toute la detention
+     * venait de la. Le montage, lui, ne pese que 23 ms.
+     *
+     * FAT32 range pourtant un compte de clusters libres dans son secteur
+     * FSInfo — UNE lecture de 512 octets au lieu d'un parcours complet. Ce
+     * rappel permet a l'appelant de le fournir, parce que lui seul connait le
+     * secteur de depart de la partition (ici : un volume GPT monte par offset).
+     *
+     * Rend `true` et renseigne `octets` si la valeur est exploitable ; rend
+     * `false` si elle ne l'est pas — auquel cas l'espace libre est declare
+     * INCONNU, et surtout pas zero : c'est ce zero-la qui avait produit le faux
+     * « carte saturee » du defaut M1.
+     *
+     * NULL : le journal retombe sur le parcours complet, avec son cout. */
+    bool (*espace_libre_rapide)(void *ctx, uint64_t *octets);
+    void *ctx_espace_libre;
     uint16_t nb_battements_differes_max;
 
     /* --- vidange d'urgence, CDC ENF-308 --- */
@@ -419,6 +443,14 @@ struct StatsJournal {
     uint32_t nb_appels_hors_coeur_0;     /* CDC ENF-102 : doit rester a 0 */
     uint32_t nb_vidanges_urgence;
     uint64_t octets_libres_estimes;
+    /* Duree du dernier releve d'espace libre, en microsecondes. Publiee parce
+       que ce parcours de table d'allocation RETIENT LE BUS PARTAGE : sans le
+       chiffre, « detention_max = 17,25 s » n'accuse personne en particulier. */
+    uint32_t duree_releve_espace_us;
+    /* Faux si l'espace libre n'a pas pu etre etabli. ⚠️ A NE PAS CONFONDRE
+       AVEC ZERO : « inconnu » et « plein » sont deux choses opposees, et les
+       confondre a deja produit un faux « carte saturee » (defaut M1). */
+    bool     espace_libre_connu;
     /* ⚠️ L'appelant a declare la carte MONTEE et le volume n'etait pas ouvert.
      * DOIT rester a 0. Une valeur non nulle signale que deux modules ne
      * s'accordent pas sur l'etat du support — c'est-a-dire exactement la

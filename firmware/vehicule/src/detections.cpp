@@ -337,6 +337,15 @@ void detections_reglages_defaut(DetectionsReglages *r)
     r->seuil_sd_pct           = 90u;
     r->seuil_autonomie_pct    = 20u;    /* config [energie] seuil_autonomie_pct */
     r->seuil_charge_cpu_pct   = 30u;    /* CDC ENF-103 */
+    /* ⚠️ 950 POUR MILLE, ET CE CHIFFRE EST UN CONSTAT, PAS UN IDEAL.
+     * Le systeme mesure 904 le 2 septembre 2026 : ce seuil est donc FRANCHI
+     * des l'allumage, et c'est voulu. Le regler a 900 pour « avoir du vert »
+     * reviendrait a graver la perte actuelle dans le contrat et a la rendre
+     * invisible — exactement ce qui a permis a ce defaut de survivre au projet
+     * entier. Le voyant doit rester allume tant que la perte n'est pas
+     * ramenee sous 5 %, ou tant que le CDC n'a pas explicitement accepte
+     * davantage. Voir l'audit, « tension de conception EF-101 / FIFO ». */
+    r->seuil_cadence_pm       = 950u;
 }
 
 bool detections_reglages_verifier(const DetectionsReglages *r,
@@ -1185,9 +1194,36 @@ void detections_maj_systeme(Detections *d, uint64_t horodatage_us,
           (int32_t)m->sd_remplissage_pct, (int32_t)r->seuil_sd_pct, 2u },
         { DET_DEF_SOUS_TENSION, (m->tension_valide && m->tension_mv <= r->seuil_tension_basse_mv),
           (int32_t)m->tension_mv, (int32_t)r->seuil_tension_basse_mv, 3u },
-        { DET_DEF_CAPTEUR_MUET, (m->sources_muettes != 0u),
+        /* ⚠️ « capteur muet » couvre aussi le capteur qui PARLE MAIS DELIRE.
+         * Une batterie presente dont la tension lue est hors de toute plage
+         * physique (255 mV le 2 septembre 2026) n'est pas une batterie faible :
+         * c'est une mesure absente qui se fait passer pour une mesure. La
+         * signaler ici, et non en SOUS_TENSION, evite de traiter une panne de
+         * capteur comme un probleme d'energie — deux causes, deux remedes. */
+        { DET_DEF_CAPTEUR_MUET,
+          (m->sources_muettes != 0u || m->mesure_energie_absurde),
           (int32_t)m->sources_muettes, 0, 3u },
-        { DET_DEF_TAMPON_SATURE,(m->tampon_remplissage_pct >= r->seuil_tampon_pct),
+        /* ⚠️ « TAMPON SATURE » N'A DE SENS QUE PENDANT UN RUN — corrige le
+         * 2 septembre 2026. La condition etait le seul remplissage, sans
+         * regarder si quelqu'un etait cense ECOULER ce tampon.
+         *
+         * Or le tampon est un ANNEAU DE PRE-DECLENCHEMENT (EF-203) : au stand,
+         * sans run ouvert, il se remplit puis tourne en ecrasant le plus
+         * ancien. C'est sa fonction, pas une panne. Mesure : au stand il
+         * franchissait 80 % apres ~12 minutes, avec `perdus = 0` tout du long,
+         * et levait une alarme permanente que rien ne pouvait faire retomber.
+         *
+         * ⚠️ Une alarme qui se declenche sur un fonctionnement nominal est une
+         * alarme qu'on apprend a ignorer — et le jour ou le tampon sature
+         * VRAIMENT, pendant un run, personne ne la regarde plus. C'est le meme
+         * defaut que le « DEFAUT SYS » anonyme corrige la veille : le cout
+         * n'est pas le faux positif, c'est la perte de credit du signal.
+         *
+         * La saturation reelle reste couverte, et deux fois plutot qu'une :
+         * ici pendant un run, et par le compteur d'echantillons perdus du
+         * tampon (ENF-306), qui lui compte la perte AVEREE. */
+        { DET_DEF_TAMPON_SATURE,
+          (m->run_ouvert && m->tampon_remplissage_pct >= r->seuil_tampon_pct),
           (int32_t)m->tampon_remplissage_pct, (int32_t)r->seuil_tampon_pct, 2u },
         { DET_DEF_AUTONOMIE_BASSE,
           (m->autonomie_valide && m->autonomie_pct < r->seuil_autonomie_pct),
@@ -1196,8 +1232,35 @@ void detections_maj_systeme(Detections *d, uint64_t horodatage_us,
          * « autonomie basse ». Ne pas savoir n'est pas la meme chose que savoir
          * que c'est bas — et taire l'ignorance serait la faire passer pour une
          * mesure (CDC ENF-306). */
-        { DET_DEF_AUTONOMIE_INCONNUE, !m->autonomie_valide,
+        /* ⚠️ « INCONNUE » ET « SANS OBJET » NE SE SIGNALENT PAS PAREIL —
+         * corrige le 2 septembre 2026.
+         *
+         * Ce defaut disait une chose juste et utile : ne pas savoir n'est pas
+         * la meme chose que savoir que c'est bas, et taire l'ignorance la
+         * ferait passer pour une mesure. Mais il ne distinguait pas le cas ou
+         * il n'y a RIEN A ESTIMER. Sur banc, alimente en USB et sans batterie,
+         * il levait une alarme permanente que rien ne pouvait faire retomber —
+         * la quatrieme fausse alarme de la journee, apres « TAMPON SATURE »,
+         * « DEFAUT SYS » anonyme et les detentions de demarrage.
+         *
+         * L'AXP2101 sait si une batterie est la : c'est un bit de registre
+         * d'etat, un FAIT lu. Sans batterie, l'autonomie n'est pas inconnue,
+         * elle est sans objet, et se taire est alors la bonne reponse.
+         *
+         * ⚠️ ET DES QU'UNE BATTERIE EST PRESENTE, LE DEFAUT REVIENT INTACT :
+         * c'est precisement le cas ou ne pas savoir compte, parce qu'on roule
+         * sur une reserve dont on ignore le fond. */
+        { DET_DEF_AUTONOMIE_INCONNUE,
+          (m->batterie_presente && !m->autonomie_valide),
           0, 0, 1u },
+        /* Le « != 0 » n'est pas une precaution de style : sans lui, le defaut
+           serait leve pendant la seconde qui suit l'allumage, avant que la
+           premiere mesure de cadence n'existe. Un defaut qui crie avant de
+           savoir est un defaut qu'on apprend a ignorer. */
+        { DET_DEF_CADENCE_DEGRADEE,
+          (m->cadence_effective_pm != 0u
+           && m->cadence_effective_pm < r->seuil_cadence_pm),
+          (int32_t)m->cadence_effective_pm, (int32_t)r->seuil_cadence_pm, 2u },
         { DET_DEF_CHARGE_CPU,   (m->charge_cpu_pct > r->seuil_charge_cpu_pct),
           (int32_t)m->charge_cpu_pct, (int32_t)r->seuil_charge_cpu_pct, 1u }
     };

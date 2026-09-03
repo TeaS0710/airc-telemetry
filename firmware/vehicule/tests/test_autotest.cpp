@@ -331,6 +331,16 @@ static void test_a01_non_teste(void)
  *  pourquoi.
  * ========================================================================= */
 
+/* Miroir binaire d'un octet — l'operation qui explique enfin 0x3E. */
+static uint8_t miroir_octet(uint8_t v)
+{
+    uint8_t r = 0u;
+    for (uint8_t i = 0u; i < 8u; ++i) {
+        r = (uint8_t)((r << 1) | (uint8_t)((v >> i) & 1u));
+    }
+    return r;
+}
+
 static uint8_t etat_imu_pour(uint8_t r00, uint8_t r01, AutotestResultat *r)
 {
     FauxMateriel       m;
@@ -362,12 +372,17 @@ static void test_a02_verdict(void)
     verifier(AUTOTEST_QMI8658_REVISION_A != AUTOTEST_QMI8658_REVISION_C,
              "la revision a plusieurs valeurs legitimes : inutilisable comme identite");
 
-    /* ⚠️ L'ETAT D'AUJOURD'HUI, ASSUME. La constante comparee est encore un
-       REVISION_ID. Ce banc l'ecrit noir sur blanc plutot que de le laisser
-       implicite : si quelqu'un la change, ce test tombe et il faudra dire
-       pourquoi — c'est exactement l'effet recherche. */
-    verifier_u32(AUTOTEST_QMI8658_ID_ATTENDU, 0x7Cu,
-                 "constante attendue NON RELACHEE par V3 (voir autotest.h, A02)");
+    /* ⚠️ LA CONSTANTE EST RELACHEE — 1er septembre 2026, ET LE BANC A FAIT SON
+       TRAVAIL. Il disait : « si quelqu'un la change, ce test tombe et il
+       faudra dire pourquoi — c'est exactement l'effet recherche. » Il est
+       tombe, et voici pourquoi.
+       La mesure existe desormais : en LSB d'abord (MODE0 comme MODE3), le
+       composant rend r00 = 0x05 et r01 = 0x7C, les deux valeurs exactes de la
+       fiche QST. Le firmware lui parlait MSB d'abord ; 0x3E etait le MIROIR
+       binaire de 0x7C. La comparaison porte maintenant sur un WHO_AM_I, ce que
+       tout ce bloc reclamait depuis le debut. */
+    verifier_u32(AUTOTEST_QMI8658_ID_ATTENDU, 0x05u,
+                 "constante attendue RELACHEE a 0x05 par la mesure du 1er sept.");
 
     /* Le releve du 6 aout. Il DOIT rester rouge tant que rien n'est explique. */
     verifier_etat(etat_imu_pour(0x3Eu, 0x7Cu, &r), AUTOTEST_E_INATTENDU,
@@ -379,18 +394,30 @@ static void test_a02_verdict(void)
        d'en tirer un verdict : les deux octets restent distincts pour
        l'auto-test, et c'est bien ainsi. Un banc qui aurait accepte « la moitie
        de la valeur attendue » aurait fige la coincidence en regle. */
+    /* ⚠️ LA BONNE RELATION N'ETAIT PAS LE DECALAGE, C'ETAIT LE MIROIR.
+       « 0x3E == 0x7C >> 1 » etait vrai et a coute un mois : un decalage d'un
+       bit oriente vers une phase d'horloge, et c'est la qu'on a cherche. La
+       relation qui portait la cause est l'autre — 0x3E est le MIROIR binaire
+       de 0x7C — et un miroir d'octet entier ne peut venir que de l'ORDRE DES
+       BITS. Les deux sont vraies ; une seule menait quelque part. */
     verifier(0x3Eu == (0x7Cu >> 1),
-             "fait arithmetique : 0x3E est exactement 0x7C decale d'un bit");
+             "0x3E est aussi 0x7C decale d'un bit — piste morte, gardee comme telle");
+    verifier(0x3Eu == miroir_octet(0x7Cu),
+             "LA relation qui portait la cause : 0x3E est le MIROIR de 0x7C");
     verifier(etat_imu_pour(0x3Eu, 0x7Cu, &r) != AUTOTEST_E_OK,
-             "un decalage d'un bit n'est PAS accepte comme identite");
+             "l'octet miroir n'est PAS accepte comme identite");
 
     /* Le WHO_AM_I de la fiche echoue lui aussi aujourd'hui, et c'est la
        demonstration que le defaut n'est pas « la carte repond mal » mais
        « on compare deux registres differents ». */
+    /* ⚠️ ET C'EST DESORMAIS L'INVERSE QUI DOIT ETRE VRAI. Ce banc verifiait que
+       le WHO_AM_I de la fiche etait REFUSE : il documentait le defaut B2 comme
+       un comportement attendu. B2 est ferme — 0x05 au registre 0x00 EST
+       l'identite, et l'auto-test doit l'accepter. */
     verifier_etat(etat_imu_pour(AUTOTEST_QMI8658_WHO_AM_I_FICHE,
                                 AUTOTEST_QMI8658_REVISION_A, &r),
-                  AUTOTEST_E_INATTENDU,
-                  "r00=0x05 (fiche) refuse AUSSI : le critere est le mauvais registre");
+                  AUTOTEST_E_OK,
+                  "r00=0x05 (fiche QST) est ACCEPTE : defaut B2 ferme");
 
     /* La valeur attendue passe, evidemment — c'est le cas nominal du code
        actuel, et il sert de reference.
@@ -619,7 +646,15 @@ static void test_ligne_journal(void)
     verifier(contient(ligne, "r00=0x3E"), "A02 : registre 0x00 nomme et imprime");
     verifier(contient(ligne, "r01=0x7C"), "A02 : registre 0x01 nomme et imprime");
     verifier(contient(ligne, "compare=r00"), "A02 : la ligne dit CE QUI est compare");
-    verifier(contient(ligne, "attendu=0x7C"), "A02 : la valeur comparee est imprimee");
+    /* La valeur comparee suit la constante : elle vaut 0x05 depuis que la
+       mesure du 1er septembre l'a relachee. Ce controle porte sur le FAIT que
+       la ligne imprime ce a quoi elle compare, pas sur l'octet lui-meme —
+       c'est pour cela qu'il est ecrit en fonction de la constante. */
+    char attendu_imprime[16];
+    snprintf(attendu_imprime, sizeof attendu_imprime, "attendu=0x%02X",
+             (unsigned)AUTOTEST_QMI8658_ID_ATTENDU);
+    verifier(contient(ligne, attendu_imprime),
+             "A02 : la valeur comparee est imprimee");
     verifier(contient(ligne, "BLOQUANT"), "A02 : le suffixe BLOQUANT est present");
 
     /* ⚠️ LE DIMENSIONNEMENT DU TAMPON EST UN CRITERE, PAS UN DETAIL.

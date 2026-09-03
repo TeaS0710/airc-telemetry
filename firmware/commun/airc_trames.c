@@ -907,3 +907,26 @@ void airc_analyseur_alimenter(AircAnalyseur *a, const uint8_t *octets, size_t n,
         analyseur_vider(a, rappel, contexte);
     }
 }
+
+/* Voir airc_trames.h : ce vocabulaire est partage entre le vehicule (qui
+ * emet), la station sol (qui affiche) et le PC (qui analyse). Un seul endroit.
+ *
+ * ⚠️ Rend le nom du PREMIER bit leve. Un evenement DEFAUT_SYS porte une cause
+ * et une seule (l'emetteur en emet un par transition) : afficher « la
+ * premiere » n'est donc pas un choix arbitraire, c'est la seule. */
+const char *airc_nom_cause_defaut(int32_t masque)
+{
+    const unsigned m = (unsigned)masque;
+    if (m & AIRC_DEF_SD_ABSENTE)          { return "SD ABSENTE"; }
+    if (m & AIRC_DEF_SD_SATUREE)          { return "SD PLEINE"; }
+    if (m & AIRC_DEF_SOUS_TENSION)        { return "SOUS-TENS."; }
+    if (m & AIRC_DEF_CAPTEUR_MUET)        { return "CAPT. MUET"; }
+    if (m & AIRC_DEF_TAMPON_SATURE)       { return "TAMPON SAT"; }
+    if (m & AIRC_DEF_AUTONOMIE_BASSE)     { return "AUTONOMIE"; }
+    if (m & AIRC_DEF_AUTONOMIE_INCONNUE)  { return "AUTON. ?"; }
+    if (m & AIRC_DEF_CHARGE_CPU)          { return "CPU"; }
+    if (m & AIRC_DEF_DEMANDE_MODE_PERDUE) { return "MODE PERDU"; }
+    if (m & AIRC_DEF_BUDGET_RADIO)        { return "BUDGET RF"; }
+    if (m & AIRC_DEF_CADENCE_DEGRADEE)    { return "CADENCE"; }
+    return "?";
+}

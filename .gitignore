@@ -1,30 +1,53 @@
+# ===========================================================================
+#  AI_RC — software
+#
+#  ⚠️ CE FICHIER A ETE ADAPTE LE 1er SEPTEMBRE 2026, quand `software/` est
+#  devenu une racine de depot a lui seul. L'ancien vivait un niveau au-dessus
+#  et prefixait ses chemins par `software/`. Ces prefixes ONT ETE RETIRES : un
+#  motif contenant une barre oblique est ancre sur le repertoire du
+#  .gitignore, donc `software/sim/corpus/*.bin` ne designerait plus rien ici.
+#
+#  C'est exactement le piege que l'ancien fichier documentait deja pour lui-
+#  meme. Verifie par `git check-ignore -v` apres ecriture, pas suppose.
+# ===========================================================================
+
 # Python
 __pycache__/
 *.py[cod]
 .venv/
 .venv-pio/
+venv/
 *.egg-info/
 
 # PlatformIO
 .pio/
+.pioenvs/
+.piolibdeps/
 .vscode/
 
-# Native builds (shared core library, tests, fuzzer)
+# Build natif (tests, fuzzing)
 build/
 *.o
 *.a
 *.so
 *.su
+
+# Binaires de test natifs
 firmware/commun/tests/test_commun
 firmware/commun/tests/fuzz_autonome
 firmware/commun/tests/fuzz_libfuzzer
 
-# Run logs are large and stay out of git.
-# The non-regression corpus (CDC EX-09) in sim/corpus/ IS versioned on purpose.
+# Donnees de run — volumineuses, hors depot.
+#
+# ⚠️ LE CORPUS DE REJEU (EX-09) EST VERSIONNE, ET IL DOIT L'ETRE : c'est lui
+# qui prouve qu'aucune analyse ne change de resultat sur un log anterieur.
+# Les deux lignes de re-inclusion ci-dessous sont donc essentielles, et leur
+# ancrage est celui de CETTE racine.
 runs/
 *.bin
+!sim/corpus/**/*.bin
 !sim/corpus/*.bin
 
-# OS
+# Systeme
 .DS_Store
 Thumbs.db

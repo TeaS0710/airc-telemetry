@@ -202,6 +202,50 @@ ffi.cdef(
         uint16_t drapeaux_qualite;
     } AircFroid;
 
+    /* Charge de la trame LIEN (0x30) — CDC EF-309, EF-502. Ce que la STATION
+       SOL ajoute a ce qu'elle relaie : RSSI, SNR, pertes, et toute sa
+       comptabilite de renoncement (ENF-306).
+       ⚠️ Elle etait jusqu'au 2 septembre 2026 definie dans
+       `firmware/sol/src/trame_lien.cpp`, hors du noyau commun : la station
+       mesurait le RSSI, l'emettait a chaque paquet, et le PC ne pouvait pas le
+       lire faute de format partage — `ingest.py` publiait `rssi_dbm = None` et
+       comptait la trame comme non decodee. Elle vit maintenant dans
+       `firmware/commun/trame_lien.h`, et se lit par `lire_lien()` ci-dessous.
+       Meme discipline que CHAUD et FROID : charge LIBRE pour le decodeur
+       generique, deserialiseur explicite, et AUCUN `struct.unpack` ici. */
+    typedef struct {
+        uint8_t  drapeaux;
+        uint8_t  mode_radio_actif;
+        uint8_t  nb_trames_relayees;
+        uint64_t t_reception_us;
+        uint32_t d_traitement_us;
+        int16_t  rssi_ddbm;
+        int16_t  snr_ddb;
+        int32_t  erreur_frequence_hz;
+        uint16_t longueur_paquet;
+        uint16_t sequence_reference;
+        uint16_t pertes_paquet;
+        uint32_t silence_ms;
+        uint32_t cumul_paquets;
+        uint32_t cumul_paquets_muets;
+        uint32_t cumul_trames_ok;
+        uint32_t cumul_type_inconnu;
+        uint32_t cumul_crc_faux;
+        uint32_t cumul_crc_lora;
+        uint32_t cumul_malformees;
+        uint32_t cumul_resync;
+        uint32_t cumul_octets_rejetes;
+        uint32_t cumul_pertes_sequence;
+        uint32_t cumul_sauts_ignores;
+        uint32_t cumul_relais_non_fideles;
+        uint32_t cumul_blocs_usb_perdus;
+        uint32_t cumul_erreurs_radio;
+        uint32_t cumul_commandes_emises;
+        uint32_t cumul_cmd_refusees;
+        uint32_t cumul_pont_troncatures;
+        uint32_t cumul_pont_erreurs_encodage;
+    } AircLienEtat;
+
     typedef struct {
         uint8_t  type;
         uint16_t sequence;
@@ -247,6 +291,8 @@ ffi.cdef(
     int  airc_serialiser_froid(const AircFroid *, uint8_t *, size_t);
     int  airc_deserialiser_chaud(const uint8_t *, uint8_t, AircChaud *);
     int  airc_deserialiser_froid(const uint8_t *, uint8_t, AircFroid *);
+    size_t airc_lien_serialiser(const AircLienEtat *, uint8_t *, size_t);
+    bool   airc_lien_deserialiser(const uint8_t *, size_t, AircLienEtat *);
     uint16_t airc_vitesse_mms_vers_cms(int32_t, uint16_t *);
     uint16_t airc_crc16(const uint8_t *, size_t);
     uint32_t airc_crc32(const uint8_t *, size_t);
@@ -322,11 +368,79 @@ ffi.cdef(
 )
 
 
+class NoyauPerime(RuntimeError):
+    """libairc.so est plus ancienne que ses sources et n'a pas pu etre refaite."""
+
+
+def _sources_noyau():
+    """Tout ce dont libairc.so derive : les .c compiles et TOUS les .h.
+
+    Le Makefile de commun/ declare `libairc.so: $(SRC) *.h`. On regarde la
+    meme chose, sans recopier sa liste de .c : un .c ajoute a SRC sans etre
+    vu ici serait un trou, alors qu'un .c present ici et absent de SRC ne
+    provoque qu'une reconstruction inutile. On penche du cote qui ne ment pas.
+    """
+    return sorted(COMMUN.glob("*.c")) + sorted(COMMUN.glob("*.h"))
+
+
 def _charger():
-    """Charge la bibliotheque, en la construisant si besoin."""
-    if not BIBLIO.exists():
-        subprocess.run(["make", "-C", str(COMMUN)], check=True,
-                       capture_output=True)
+    """Charge la bibliotheque, en la reconstruisant si elle est PERIMEE.
+
+    ⚠️ L'ANCIEN CRITERE ETAIT `if not BIBLIO.exists()`, ET IL A PRODUIT UNE
+    REGRESSION SILENCIEUSE LE 2 SEPTEMBRE 2026.
+
+    `libairc.so` est ignoree par git et n'est reconstruite que par le Makefile
+    de `commun/`, que rien n'appelait automatiquement. Elle avait un mois de
+    retard sur ses sources. Tant que le protocole ne bougeait pas, cela ne se
+    voyait pas — puis la trame LIEN est entree dans le noyau partage, et tout
+    poste ayant deja execute la chaine PC s'est retrouve avec une bibliotheque
+    DEPOURVUE de `airc_lien_deserialiser`. La consequence n'etait meme pas une
+    erreur lisible : l'AttributeError etait levee a l'interieur d'un rappel
+    cffi, que cffi ne peut pas propager — elle finissait en
+    « Exception ignored » sur la sortie d'erreur, et la trame disparaissait.
+
+    ⚠️ CE FICHIER EST LE SEUL ENDROIT OU LE PC OUVRE CETTE BIBLIOTHEQUE. C'est
+    donc ici, et nulle part ailleurs, que la fraicheur doit etre garantie :
+    une cible de Makefile ne protege que ceux qui pensent a la lancer, et le
+    projet a deja paye pour savoir qu'une garantie facultative n'en est pas
+    une. Le principe fondateur — « le PC decode avec EXACTEMENT le code qui a
+    encode » — n'est vrai que si cette verification existe.
+
+    ⚠️ ET SI LA RECONSTRUCTION ECHOUE, ON LEVE. On ne charge JAMAIS une
+    bibliotheque dont on sait qu'elle est perimee : elle decoderait avec un
+    format ancien des trames ecrites avec un format neuf, et rendrait des
+    valeurs plausibles et fausses (CDC ENF-306 : annoncer, jamais degrader en
+    silence).
+    """
+    sources = _sources_noyau()
+    perimee = False
+    if BIBLIO.exists():
+        if sources:
+            age_biblio = BIBLIO.stat().st_mtime
+            plus_recente = max(f.stat().st_mtime for f in sources)
+            perimee = plus_recente > age_biblio
+    else:
+        perimee = True
+
+    if perimee:
+        fait = subprocess.run(["make", "-C", str(COMMUN), "libairc.so"],
+                              capture_output=True, text=True)
+        if fait.returncode != 0:
+            raise NoyauPerime(
+                "libairc.so est plus ancienne que les sources de "
+                f"{COMMUN} et sa reconstruction a echoue. Le PC ne peut pas "
+                "decoder avec un noyau different de celui qui a encode.\n"
+                f"sortie de make :\n{fait.stdout}{fait.stderr}")
+        # Une reconstruction qui laisse le fichier plus vieux que ses sources
+        # signifierait que le Makefile ne fait pas ce qu'on croit. On ne
+        # devine pas : on le dit.
+        if BIBLIO.exists() and sources:
+            if max(f.stat().st_mtime for f in sources) > BIBLIO.stat().st_mtime:
+                raise NoyauPerime(
+                    f"make a rendu 0 mais {BIBLIO.name} reste plus ancienne "
+                    "que ses sources : la regle de construction ne couvre pas "
+                    "tout ce dont elle depend.")
+
     return ffi.dlopen(str(BIBLIO))
 
 
@@ -353,6 +467,30 @@ TYPE_INCONNU, LONGUEUR_INVALIDE = -4, -5
 Q_ECRETE, Q_HORS_BORNES, Q_FIGE, Q_SAUT = 0x0001, 0x0002, 0x0004, 0x0008
 Q_DEFAUT_TEMPOREL, Q_FIX_DEGRADE, Q_SATURE = 0x0010, 0x0020, 0x0040
 Q_SOURCE_ABSENTE, Q_EXPERIMENTAL = 0x0080, 0x0100
+
+# --- charge de la trame LIEN — miroir de firmware/commun/trame_lien.h -------
+# ⚠️ Ces constantes sont recopiees, comme les types de trames ci-dessus : cffi
+# en mode ABI lit des symboles, pas des `#define`. Ce qui n'est PAS recopie —
+# et c'est tout ce qui compte — c'est la DISPOSITION des octets : elle n'est
+# lue que par `airc_lien_deserialiser`, en C, le meme code que celui qui a
+# ecrit la charge dans la station.
+LIEN_VERSION_CHARGE = 1
+LIEN_TAILLE_CHARGE = 106
+
+LIEN_D_SILENCE = 0x01          # EF-310
+LIEN_D_ENDORMISSEMENT = 0x02   # EF-255 : sommeil ANNONCE, pas une panne
+LIEN_D_BALAYAGE = 0x04
+LIEN_D_RELAIS_INFIDELE = 0x08
+LIEN_D_PONT_SATURE = 0x10
+LIEN_D_CRC_LORA = 0x20
+LIEN_D_EMISSION = 0x40
+
+# ⚠️ -32768, soit 0x8000 : « le modem ne m'a rien dit ». Divisee par 10 comme
+# une mesure, cette sentinelle vaut -3276,8 dBm — un nombre, dans la bonne
+# unite, parfaitement faux. `lire_lien` la traduit en None, une seule fois,
+# ici, pour que personne en aval n'ait a y penser.
+LIEN_RSSI_INDISPONIBLE = -32768
+LIEN_SNR_INDISPONIBLE = -32768
 
 EVT_DEBUT_RUN, EVT_FIN_RUN, EVT_IMPACT, EVT_DECOLLAGE = 1, 2, 3, 4
 EVT_ATTERRISSAGE, EVT_TONNEAU, EVT_ECRETAGE, EVT_FIX_PERDU = 5, 6, 7, 8
@@ -556,6 +694,8 @@ def _copier_trame(t) -> dict:
             base.update(_lire_chaud(base["brut"]))
         elif ty == T_FROID:
             base.update(_lire_froid(base["brut"]))
+        elif ty == T_LIEN:
+            base.update(lire_lien(base["brut"]) or {"charge_illisible": True})
 
     return base
 
@@ -610,6 +750,92 @@ def _lire_froid(charge: bytes) -> dict:
         "type_fix": v.type_fix,
         "qualite": v.drapeaux_qualite,
     }
+
+
+# ---------------------------------------------------------------------------
+# Trame LIEN — ce que la STATION SOL ajoute (CDC EF-309, EF-502)
+# ---------------------------------------------------------------------------
+
+#: Champs de `AircLienEtat`, lus dans la declaration cffi elle-meme plutot que
+#: recopies : une liste de plus a tenir a jour serait une occasion de plus de
+#: deriver. Un champ ajoute au C (avec un nouveau numero de version de charge)
+#: apparait ici sans que personne n'ait a y penser.
+_CHAMPS_LIEN = tuple(nom for nom, _ in ffi.typeof("AircLienEtat").fields)
+
+
+def lire_lien(charge: bytes) -> dict | None:
+    """Charge d'une trame LIEN (0x30) — qualite de lien mesuree par la station.
+
+    Rend `None` si la charge est refusee par le noyau commun : mauvaise taille,
+    ou numero de version de charge inconnu. ⚠️ REFUSER EST LE COMPORTEMENT
+    ATTENDU, pas un incident a contourner : lire « au mieux » une disposition
+    qui a change produirait un RSSI credible et faux, et un RSSI faux se lit
+    exactement comme un vrai.
+
+    ⚠️ CETTE FONCTION EST LE DECODEUR QUE `pc/ingest.py` ATTENDAIT.
+    Jusqu'au 2 septembre 2026 la charge LIEN n'existait que dans
+    `firmware/sol/src/trame_lien.cpp` : aucun format partage, donc
+    `ConfigIngestion.decodeur_lien` restait `None`, `rssi_dbm` et `snr_db`
+    restaient `None` et chaque trame LIEN etait comptee comme non decodee. Elle
+    est maintenant dans `firmware/commun/`, et le PC la lit avec le meme code
+    que celui qui l'a ecrite — jamais avec un `struct.unpack` recopie ici.
+
+    Les cles portent les noms des champs C. S'y ajoutent :
+      * `rssi_dbm` / `snr_db` : la mesure en unite physique, ou `None` quand le
+        modem n'a rien fourni (sentinelle `LIEN_RSSI_INDISPONIBLE`). Le champ
+        brut `rssi_ddbm` reste present : le lecteur qui veut voir la sentinelle
+        la voit ;
+      * les drapeaux `AIRC_LIEN_D_*` deplies en booleens.
+    """
+    v = ffi.new("AircLienEtat *")
+    if not lib.airc_lien_deserialiser(charge, len(charge), v):
+        return None
+
+    lu = {nom: int(getattr(v, nom)) for nom in _CHAMPS_LIEN}
+
+    # ⚠️ La conversion en dBm n'a lieu QUE si la valeur est une mesure. Sinon
+    # elle vaut None : « je ne sais pas » n'est pas -3276,8 dBm.
+    rssi = int(v.rssi_ddbm)
+    snr = int(v.snr_ddb)
+    lu["rssi_dbm"] = None if rssi == LIEN_RSSI_INDISPONIBLE else rssi / 10.0
+    lu["snr_db"] = None if snr == LIEN_SNR_INDISPONIBLE else snr / 10.0
+
+    d = int(v.drapeaux)
+    lu.update(
+        silence=bool(d & LIEN_D_SILENCE),
+        endormissement=bool(d & LIEN_D_ENDORMISSEMENT),
+        balayage=bool(d & LIEN_D_BALAYAGE),
+        relais_infidele=bool(d & LIEN_D_RELAIS_INFIDELE),
+        pont_sature=bool(d & LIEN_D_PONT_SATURE),
+        crc_lora=bool(d & LIEN_D_CRC_LORA),
+        emission=bool(d & LIEN_D_EMISSION),
+    )
+    return lu
+
+
+def serialiser_lien(champs: dict) -> bytes:
+    """Fabrique une charge LIEN — pour les bancs et le simulateur de station.
+
+    Le PC n'emet jamais de trame LIEN en service : c'est la station qui la
+    produit. Cette fonction existe pour que les bancs eprouvent l'aller-retour
+    avec le MEME serialiseur que la station, et non avec un encodeur Python
+    ecrit pour l'occasion — qui prouverait seulement qu'il sait se relire.
+
+    Les cles absentes valent 0. Une cle inconnue est REFUSEE : une faute de
+    frappe qui ferait taire un champ produirait une charge silencieusement
+    incomplete.
+    """
+    inconnues = sorted(set(champs) - set(_CHAMPS_LIEN))
+    if inconnues:
+        raise ValueError(f"champs inconnus de AircLienEtat : {inconnues}")
+    v = ffi.new("AircLienEtat *")
+    for nom, valeur in champs.items():
+        setattr(v, nom, valeur)
+    sortie = ffi.new("uint8_t[%d]" % LIEN_TAILLE_CHARGE)
+    n = lib.airc_lien_serialiser(v, sortie, LIEN_TAILLE_CHARGE)
+    if n != LIEN_TAILLE_CHARGE:
+        raise RuntimeError("airc_lien_serialiser a refuse la serialisation")
+    return bytes(ffi.buffer(sortie, n))
 
 
 # ---------------------------------------------------------------------------

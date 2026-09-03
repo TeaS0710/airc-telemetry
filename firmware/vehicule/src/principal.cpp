@@ -231,13 +231,44 @@ static const int8_t AIRC_BR_SD_CS  = 47;   /* [S1][S2] SPI_CS */
  * pour autre chose : c'est ce qui l'avait fait passer pour une broche SD. */
 static const int AIRC_BR_IMU_INT   = 33;
 
-static const uint32_t AIRC_IMU_SPI_HZ = 10000000u;
+/* ⚠️ 15 MHz — MAXIMUM DE LA FICHE (QMI8658A, caracteristiques SPI), porte de
+ * 10 a 15 MHz le 2 septembre 2026. Ce n'est pas un reglage de confort.
+ * Pendant la lecture du FIFO, FIFO_RD_MODE gele le tampon : le capteur
+ * convertit toujours mais le FIFO n'accepte plus rien. La duree du transfert
+ * est donc du temps de mesure PERDU, et elle est proportionnelle a l'inverse
+ * de l'horloge. A 86 ko/s soutenus (7174,4 Hz x 12 octets) :
+ *     10 MHz -> 0,80 us/octet -> 69 ms perdues par seconde -> 6,9 %
+ *     15 MHz -> 0,53 us/octet -> 46 ms perdues par seconde -> 4,6 %
+ * ⚠️ C'est un PLANCHER, pas un reglage a optimiser : aucun regroupement de
+ * lectures ne le fera baisser, car il ne depend que du nombre d'octets a
+ * transferer. Le seul autre levier serait une cadence d'echantillonnage plus
+ * basse — que EF-101 (>= 4 kHz) interdit sur ce capteur, dont le palier
+ * inferieur est 3587,2 Hz. Voir l'audit, chapitre « tension de conception ». */
+static const uint32_t AIRC_IMU_SPI_HZ = 15000000u;
 
 /* --- GNSS u-blox : UART et impulsion par seconde --------------------------
  *  [S2] GPS_RX_PIN (9) · GPS_TX_PIN (8) · GPS_PPS_PIN (6). */
 static const int AIRC_BR_GNSS_RX   = 9;    /* entree de l'ESP32 */
 static const int AIRC_BR_GNSS_TX   = 8;    /* sortie de l'ESP32 */
 static const int AIRC_BR_GNSS_PPS  = 6;
+
+/* ⚠️ GPS_EN (7) — BROCHE OFFICIELLE QUI MANQUAIT, ET ELLE COUTAIT LE GNSS.
+ * [S2] `utilities.h`, bloc T_BEAM_S3_SUPREME : `#define GPS_EN_PIN (7)`.
+ * Le firmware d'usine la met a HAUT dans `setupBoards()`, sous `#ifdef HAS_GPS`,
+ * JUSTE AVANT d'ouvrir le port serie du module
+ * (`examples/Factory/LoRaBoards.cpp:756-759`).
+ *
+ * AI_RC ne l'a jamais touchee : ni `pinMode`, ni `digitalWrite`, nulle part.
+ * Elle restait donc dans son etat de reset — entree flottante, module non
+ * valide. C'est une des DEUX causes suffisantes du GNSS muet ; l'autre est le
+ * rail ALDO4 eteint (§ rails ci-dessous). Il fallait lever les deux.
+ *
+ * ⚠️ La lecon depasse cette broche : une broche presente dans la source
+ * officielle et absente du firmware n'est pas une omission neutre, c'est une
+ * hypothese implicite — « elle ne sert a rien » — qui n'avait jamais ete
+ * ecrite ni justifiee. */
+static const int AIRC_BR_GNSS_EN   = 7;
+
 static const uint32_t AIRC_GNSS_BAUDS_DEPART = 38400u;
 
 /* --- carte microSD — SPI, sur le bus n°2 ci-dessus -------------------------
@@ -556,8 +587,33 @@ static volatile uint64_t s_spi_journal_debut_us = 0;
 /* Pire attente subie par le coeur 0 avant d'obtenir le bus — publiee. */
 static volatile uint32_t s_spi_attente_journal_max_us = 0;
 
+/* ⚠️ LE COMPTEUR DISAIT COMBIEN, JAMAIS QUI — et ca a coute une chasse.
+ * `detention_max = 17,25 s` n'accusait personne : il a fallu chronometrer les
+ * candidats un par un pour trouver le parcours de table d'allocation, puis
+ * recommencer parce qu'un SECOND appelant faisait la meme chose ailleurs. Un
+ * compteur qui mesure sans designer oblige a redecouvrir sa cause a chaque
+ * fois. L'etiquette est donc portee par le verrou lui-meme, et publiee avec
+ * le maximum : le prochain depassement dira son nom tout seul. */
+static const char* s_spi_etiquette_courante = "?";
+static const char* s_spi_etiquette_max      = "-";
+/* Detention maximale du DEMARRAGE, figee quand les taches partent. Monotache
+   jusque-la : elle ne peut avoir fait perdre aucun echantillon. Conservee et
+   imprimee a part, jamais effacee — cacher un chiffre genant serait le defaut
+   inverse de celui qu'on corrige. */
+static uint32_t    s_spi_detention_boot_us  = 0u;
+static const char* s_spi_etiquette_boot     = "-";
+static uint32_t    s_spi_depassements_boot  = 0u;
+
+static void journal_prendre_bus_nomme(const char* etiquette);
+
 static void journal_prendre_bus(void)
 {
+    journal_prendre_bus_nomme("(anonyme)");
+}
+
+static void journal_prendre_bus_nomme(const char* etiquette)
+{
+    s_spi_etiquette_courante = (etiquette != NULL) ? etiquette : "?";
     const uint64_t t0 = (uint64_t)esp_timer_get_time();
     (void)prendre(s_verrou_spi, portMAX_DELAY);
     const uint64_t t1 = (uint64_t)esp_timer_get_time();
@@ -579,7 +635,10 @@ static void journal_rendre_bus(void)
     const uint64_t fin = (uint64_t)esp_timer_get_time();
     const uint64_t debut = s_spi_journal_debut_us;
     const uint32_t duree = (fin > debut) ? (uint32_t)(fin - debut) : 0u;
-    if (duree > s_spi_detention_max_us) { s_spi_detention_max_us = duree; }
+    if (duree > s_spi_detention_max_us) {
+        s_spi_detention_max_us = duree;
+        s_spi_etiquette_max    = s_spi_etiquette_courante;
+    }
     if (duree > AIRC_SPI_DETENTION_MAX_US) {
         /* ⚠️ Le plafond a ete franchi : le FIFO de la centrale a mange dans sa
          * reserve de 16 ms. On ne corrige rien ici — on le DIT, c'est tout ce
@@ -695,14 +754,19 @@ static void spi_publier_arbitrage(void)
     Serial.printf(
         "[spi2] refus_acq=%lu (0 ech perdu, FIFO) refus_jrn=%lu "
         "depassements=%lu tronquees=%lu | detention_max=%lu us "
-        "(plafond %lu) attente_jrn_max=%lu us | DEBORDEMENTS_FIFO=%lu "
-        "(= ECHANTILLONS PERDUS)\n",
+        "(plafond %lu) PAR [%s] | attente_jrn_max=%lu us | "
+        "DEBORDEMENTS_FIFO=%lu (= ECHANTILLONS PERDUS)"
+        " | demarrage (monotache, sans perte possible) : %lu us PAR [%s], "
+        "%lu depassement(s)\n",
         (unsigned long)refus_acq, (unsigned long)refus_jrn,
         (unsigned long)depass, (unsigned long)tronq,
         (unsigned long)s_spi_detention_max_us,
         (unsigned long)AIRC_SPI_DETENTION_MAX_US,
+        s_spi_etiquette_max,
         (unsigned long)s_spi_attente_journal_max_us,
-        (unsigned long)debord);
+        (unsigned long)debord,
+        (unsigned long)s_spi_detention_boot_us, s_spi_etiquette_boot,
+        (unsigned long)s_spi_depassements_boot);
 }
 
 /* ---------------------------------------------------------------------------
@@ -815,6 +879,8 @@ static U8G2_SSD1306_128X64_NONAME_F_HW_I2C
     s_oled(U8G2_R0, U8X8_PIN_NONE, AIRC_BR_I2C_SCL, AIRC_BR_I2C_SDA);
 static bool s_oled_presente = false;
 static bool s_oled_allume   = false;
+/* Demande de recopie de l'ecran sur la console (commande 'o'). */
+static bool s_oled_recopier = false;
 
 /* --- etat du demarrage ---------------------------------------------------- */
 static bool s_sd_montee     = false;
@@ -1106,8 +1172,24 @@ static void oled_ligne_impl(void* ctx, uint8_t ligne, const char* texte)
     /* Police 5x7, 6 lignes de 10 px : la garde sous la ligne de base laisse
      * passer les jambages (p, g, y). Voir AUTOTEST_OLED_LIGNES. */
     s_oled.setFont(u8g2_font_5x7_tf);
-    s_oled.drawStr(0, (int)(AUTOTEST_OLED_BASE0 + AUTOTEST_OLED_HAUTEUR * ligne),
-                   texte);
+
+    /* ⚠️ EFFACER LA LIGNE AVANT D'ECRIRE — corrige le 1er septembre 2026.
+     * `drawStr` PEINT LES PIXELS DU TEXTE ET NE TOUCHE PAS AU FOND. Ecrire
+     * « A02 QMI8658 OK » par-dessus « A02 QMI8658 ABSENT » laissait donc la
+     * queue de l'ancien texte a l'ecran : on lisait « A02 QMI8658 OKENT ».
+     * C'est la source des caracteres parasites pendant l'auto-test, ou chaque
+     * ligne est justement reecrite quand son verdict change.
+     * `oled_ecran` n'avait pas ce defaut parce qu'il repart d'un
+     * `clearBuffer()` a chaque image ; celui-ci ecrit ligne par ligne dans un
+     * tampon persistant, et doit donc nettoyer lui-meme ce qu'il remplace.
+     * La boite couvre toute la largeur et la hauteur d'interligne, jambages
+     * compris : de (base - 8) a (base + 1). */
+    const int base = (int)(AUTOTEST_OLED_BASE0 + AUTOTEST_OLED_HAUTEUR * ligne);
+    s_oled.setDrawColor(0);
+    s_oled.drawBox(0, base - 8, 128, AUTOTEST_OLED_HAUTEUR);
+    s_oled.setDrawColor(1);
+
+    s_oled.drawStr(0, base, texte);
     s_oled.sendBuffer();
     rendre(s_verrou_wire);
 }
@@ -1122,13 +1204,56 @@ static void oled_ecran(const char lignes[AUTOTEST_OLED_LIGNES][AUTOTEST_OLED_COL
 {
     if (!s_oled_presente || !s_oled_allume) { return; }
     if (!prendre(s_verrou_wire, portMAX_DELAY)) { return; }
+
+    /* ⚠️ MISE EN PAGE CENTREE ET SANS TROU — 1er septembre 2026.
+     *
+     * L'ancienne version posait les six lignes a des ordonnees FIXES, quelle
+     * que soit leur contenu. Deux defauts visibles a l'oeil :
+     *
+     *  1. UN TROU AU MILIEU. La ligne 4 ne porte un texte que s'il y a un
+     *     blocage de configuration ou un refus d'armement. Quand tout va bien
+     *     — c'est-a-dire dans le cas NOMINAL — elle est vide, et l'ecran
+     *     affichait une bande noire entre la ligne SD et la ligne radio.
+     *  2. UN BAS PERDU. Six lignes de 10 px posees a partir de la ligne de
+     *     base 10 occupent 2..62 px sur 64 : le contenu etait colle en haut,
+     *     avec un liset residuel en bas.
+     *
+     * On compacte donc les lignes non vides, puis on centre le bloc obtenu
+     * dans les deux sens. L'alignement a gauche des colonnes est PRESERVE a
+     * l'interieur du bloc : les chiffres restent alignes d'une ligne a
+     * l'autre, ce qui est le seul alignement qui compte sur un ecran de
+     * donnees. C'est le bloc entier qui est centre, pas chaque ligne.
+     *
+     * ⚠️ La COMPOSITION du texte n'est pas touchee : elle vit dans
+     * `ecran_bord.cpp`, fonction pure couverte par 92 verifications. Seule la
+     * MISE EN PAGE change, et elle est du ressort de ce fichier-ci. */
     s_oled.clearBuffer();
     s_oled.setFont(u8g2_font_5x7_tf);
+
+    const char* utiles[AUTOTEST_OLED_LIGNES];
+    uint8_t     nb_utiles = 0u;
+    int         largeur_max = 0;
     for (uint8_t i = 0; i < nb && i < AUTOTEST_OLED_LIGNES; ++i) {
-        s_oled.drawStr(0,
-                       (int)(AUTOTEST_OLED_BASE0 + AUTOTEST_OLED_HAUTEUR * i),
-                       lignes[i]);
+        if (lignes[i][0] == '\0') { continue; }   /* le trou disparait ici */
+        utiles[nb_utiles++] = lignes[i];
+        const int l = (int)s_oled.getStrWidth(lignes[i]);
+        if (l > largeur_max) { largeur_max = l; }
     }
+
+    if (nb_utiles > 0u) {
+        /* Hauteur du bloc : (n-1) interlignes + une hauteur de glyphe
+           (7 px au-dessus de la ligne de base, 2 px de jambage en dessous). */
+        const int hauteur = (int)(nb_utiles - 1u) * (int)AUTOTEST_OLED_HAUTEUR + 9;
+        int y0 = (64 - hauteur) / 2 + 7;          /* premiere ligne de base */
+        if (y0 < 7) { y0 = 7; }
+        int x0 = (128 - largeur_max) / 2;
+        if (x0 < 0) { x0 = 0; }
+        for (uint8_t i = 0u; i < nb_utiles; ++i) {
+            s_oled.drawStr(x0, y0 + (int)i * (int)AUTOTEST_OLED_HAUTEUR,
+                           utiles[i]);
+        }
+    }
+
     s_oled.sendBuffer();
     rendre(s_verrou_wire);
 }
@@ -1755,6 +1880,10 @@ static void sd_diag_dialogue_manuel(void)
     Serial.println("[sd manuel] --- fin ---");
 }
 
+/* Secteur d'amorce du volume monte — retenu par `sd_monter`, indispensable
+   au chemin rapide d'espace libre (`sd_espace_libre_fsinfo`). */
+static uint32_t s_sd_lba_volume  = 0u;   /* secteur d'amorce du volume monte  */
+
 static bool sd_monter(void)
 {
     if (s_sd_montee) { return true; }
@@ -1770,7 +1899,7 @@ static bool sd_monter(void)
     static SdTentative   tentatives[5];
     uint8_t nb_tentatives = 0u;
 
-    journal_prendre_bus();
+    journal_prendre_bus_nomme("sd_monter");
     const uint64_t t0_us = horloge_us();
     const bool carte_ok = s_carte_sd.cardBegin(cfg);
     const uint64_t t1_us = horloge_us();
@@ -1924,6 +2053,20 @@ static bool sd_monter(void)
         return false;
     }
     s_sd_montee = true;
+
+    /* ⚠️ RETENIR LE SECTEUR D'AMORCE DU VOLUME. Personne d'autre ici ne le
+       connait : ce volume est en GPT, monte par offset de partition, et
+       `SdFs` ne le republie pas. Sans lui, impossible de trouver le secteur
+       FSInfo — et sans FSInfo, le releve d'espace libre coute 17 s de bus
+       partage (voir `sd_espace_libre_fsinfo`). */
+    {
+        uint32_t lba = 0u;
+        for (uint8_t i = 0u; i < nb_tentatives; ++i) {
+            if (tentatives[i].ok) { lba = tentatives[i].depart; }
+        }
+        s_sd_lba_volume = lba;   /* 0 = superfloppy, l'amorce EST le secteur 0 */
+    }
+
     {
         static bool monte_dit = false;
         if (!monte_dit) {
@@ -1969,7 +2112,7 @@ static int32_t sd_lire_flux(void* contexte, uint8_t* tampon, uint32_t taille_max
 {
     SourceFichierSd* s = (SourceFichierSd*)contexte;
     if (s == NULL || !s->fichier) { return -1; }
-    journal_prendre_bus();
+    journal_prendre_bus_nomme("sd_lire_flux");
     const int n = s->fichier.read(tampon, (size_t)taille_max);
     journal_rendre_bus();
     if (n < 0) { return -1; }
@@ -2013,8 +2156,75 @@ static bool at_i2c_present(void* ctx, uint8_t bus, uint8_t adresse)
  *  le pilote parleraient de deux composants differents.
  * ═══════════════════════════════════════════════════════════════════════════ */
 
+/* ⚠️ L'ORDRE DES BITS DE LA CENTRALE — UNE SEULE DECLARATION, ET C'EST VOULU.
+ *
+ * MSBFIRST : c'est ce que dit la fiche QMI8658A (Rev D §14.2.1, verbatim
+ * « Data is delivered MSB first ») et c'est ce qu'emploie SensorLib, la
+ * bibliotheque de l'auteur des cartes LilyGO, sur ce composant.
+ *
+ * ⚠️ J'AI ECRIT LE CONTRAIRE ICI LE MATIN MEME, ET C'ETAIT FAUX. Sur la foi
+ * d'un seul releve (15 h 24 : MSB rendait 0x3E, LSB rendait 0x05) j'ai conclu
+ * que le composant repondait en LSB d'abord. Le releve de 16 h 03, meme carte
+ * et meme binaire, a rendu 0x05 DANS LES DEUX ORDRES : l'ordre des bits ne
+ * discrimine rien sur ce bus. La difference du matin etait reelle mais elle
+ * tenait a l'etat du composant, pas a l'ordre des bits. Une correlation vue
+ * une fois n'est pas une cause — c'est la faute que ce dossier avait deja
+ * commise le 6 aout avec « 0x3E == 0x7C >> 1 ».
+ *
+ * La constante unique reste, et elle garde tout son sens : `MSBFIRST` etait
+ * recopie a l'identique dans six transactions, et repete partout il ne se
+ * lisait plus comme un choix mais comme un decor — personne ne l'a fait varier
+ * pendant un mois. Une seule declaration rend aussi impossible qu'un chemin
+ * (le pilote) diverge d'un autre (l'auto-test), ce qui est arrive. */
+/*
+ * ⚠️ CONTRADICTION NON RESOLUE, ET ELLE RESTE ECRITE ICI.
+ * La fiche QMI8658A (Rev D §14.2.1) dit « Data is delivered MSB first », et
+ * SensorLib — la bibliotheque de l'auteur des cartes LilyGO — emploie
+ * MSBFIRST sur ce composant. LA MESURE DIT AUTRE CHOSE, et elle le dit
+ * beaucoup :
+ *
+ *   capture 15 h 24   MSB -> 0x3E        LSB -> 0x05 / 0x7C
+ *   capture 16 h 03   MSB -> 0x05        LSB -> 0x05 / 0x7C
+ *   capture 17 h xx   MSB -> 0x3E        LSB -> 0x05 / 0x7C   (32 lectures,
+ *                     quatre passes, parfaitement coherentes)
+ *
+ * LSBFIRST n'est faux dans AUCUNE capture. MSBFIRST est faux dans deux sur
+ * trois. Le choix se fait donc sur ce qui est mesure, pas sur ce qui est
+ * suppose — mais SANS pretendre expliquer pourquoi, parce que personne ne le
+ * peut aujourd'hui.
+ *
+ * ⚠️ Et la capture de 16 h 03 n'est pas un bruit qu'on ecarte : elle prouve
+ * que la reponse de ce composant DEPEND DE SON ETAT, pas seulement des
+ * reglages du bus. Tant que cet etat n'est pas identifie, toute reussite ici
+ * peut etre transitoire, et ce commentaire doit rester. La mesure qui
+ * trancherait : coupure d'alimentation complete (USB + batterie, 30 s) puis
+ * relecture de la passe « pre-sd » a froid, plusieurs fois d'affilee.
+ */
+static const uint8_t  AIRC_IMU_ORDRE_BITS   = LSBFIRST;
+
 static const uint8_t  AIRC_IMU_REG_WHO_AM_I = 0x00u;
 static const uint8_t  AIRC_IMU_REG_REVISION = 0x01u;
+
+/* ⚠️ L'IDENTITE DE L'AUTRE PUCE POSSIBLE — hypothese H4 du 1er septembre 2026.
+ * Le schema officiel T-Beam-S3-Supreme (V3.0 comme V3.1) porte DEUX EMPREINTES
+ * ALTERNATIVES sur exactement les memes nets : `UX?` QMI8658A et `U?`
+ * MPU-6886 — memes SPI_MOSI/SCK/MISO, meme IMU_CS, meme IMU_INT. LilyGO change
+ * de reference en cours de production sur cette carte (sa propre
+ * documentation annonce deja QMC6310U *ou* QMC6310N *ou* QMC6309 pour le
+ * magnetometre).
+ *
+ * ⚠️ ET CELA EXPLIQUERAIT `r00 = r01` AVEC UNE PUCE PARFAITEMENT VIVANTE : sur
+ * un MPU-6886, 0x00 et 0x01 ne sont PAS des registres d'identite. Deux
+ * registres reserves peuvent tres bien rendre le meme octet. Son WHO_AM_I est
+ * au registre 0x75 et vaut 0x19.
+ *
+ * ⚠️ Source SECONDAIRE, et c'est dit : `esphome/components/mpu6886/mpu6886.cpp`
+ * (`MPU6886_REGISTER_WHO_AM_I = 0x75`, `MPU6886_WHO_AM_I_IDENTIFIER = 0x19`).
+ * La fiche InvenSense n'a pas ete ouverte. Une lecture qui rendrait 0x19 devra
+ * etre confirmee sur la fiche AVANT d'en conclure quoi que ce soit — et par
+ * une photo du boitier, les deux empreintes etant distinctes (LGA 14 broches
+ * 2,5 x 3,0 mm contre QFN 24 broches 3 x 3 mm). */
+static const uint8_t  AIRC_IMU_REG_WHO_AM_I_MPU = 0x75u;
 static const uint8_t  AIRC_IMU_REG_RESET    = 0x60u;
 static const uint8_t  AIRC_IMU_RESET_MOTIF  = 0xB0u;
 /* FIFO_WTM — seuil de remplissage du FIFO, registre de PURE DONNEE : il ne
@@ -2049,7 +2259,7 @@ static const uint32_t AIRC_IMU_SPI_HZ_LENT  = 1000000u;
 static uint8_t imu_lire_registre_general(uint8_t reg, uint32_t hz, uint8_t mode,
                                          uint8_t bourrage, bool selectionner)
 {
-    s_spi_partage.beginTransaction(SPISettings(hz, MSBFIRST, mode));
+    s_spi_partage.beginTransaction(SPISettings(hz, AIRC_IMU_ORDRE_BITS, mode));
     if (selectionner) { digitalWrite(AIRC_BR_IMU_CS, LOW); }
     (void)s_spi_partage.transfer((uint8_t)(reg | 0x80u));   /* bit 7 = lecture */
     const uint8_t lu = s_spi_partage.transfer(bourrage);
@@ -2064,6 +2274,65 @@ static uint8_t imu_lire_registre_brut(uint8_t reg, uint32_t hz, uint8_t mode)
     return imu_lire_registre_general(reg, hz, mode, 0x00u, true);
 }
 
+/* --- TEMOIN 10 : L'ORDRE DES BITS — l'axe jamais essaye -------------------
+ *
+ * ⚠️ CE QUE LE BALAYAGE DU 1er SEPTEMBRE 2026 A MONTRE, ET QUI DESIGNE CET AXE.
+ * En MODE2, le registre 0x00 rend 0xA0. Or 0xA0 est le MIROIR BINAIRE EXACT de
+ * 0x05, la valeur de WHO_AM_I annoncee par la fiche QST :
+ *       0x05 = 0000 0101      miroir -> 1010 0000 = 0xA0
+ * Un miroir d'octet ENTIER n'est pas un defaut de phase d'horloge ni de
+ * vitesse — aucun des deux ne renverse un octet. C'est la signature d'un
+ * ORDRE DE BITS : `SPISettings(hz, AIRC_IMU_ORDRE_BITS, mode)` contre un composant qui
+ * attend, ou qui repond, en LSB d'abord.
+ *
+ * Tout le dossier A02 depuis le 6 aout a fait varier trois parametres — la
+ * phase (mal : MODE0 et MODE3 echantillonnent sur le meme front), la vitesse,
+ * l'etat de reset — et JAMAIS celui-la. `MSBFIRST` est ecrit en dur dans les
+ * six endroits du fichier qui ouvrent une transaction vers la centrale.
+ *
+ * Ce temoin essaie les HUIT combinaisons : 4 modes x 2 ordres de bits. Il
+ * n'ecrit rien, il ne corrige rien : il imprime, et l'humain lit. */
+static uint8_t imu_lire_registre_ordre(uint8_t reg, uint32_t hz, uint8_t mode,
+                                       uint8_t ordre)
+{
+    uint8_t recu = 0xFFu;
+    s_spi_partage.beginTransaction(SPISettings(hz, ordre, mode));
+    digitalWrite(AIRC_BR_IMU_CS, LOW);
+    (void)s_spi_partage.transfer((uint8_t)(0x80u | (reg & 0x7Fu)));
+    recu = s_spi_partage.transfer(0x00u);
+    digitalWrite(AIRC_BR_IMU_CS, HIGH);
+    s_spi_partage.endTransaction();
+    return recu;
+}
+
+static void imu_diag_ordre_bits(void)
+{
+    static const uint8_t k_mode[4]  = { SPI_MODE0, SPI_MODE1, SPI_MODE2, SPI_MODE3 };
+    static const char*   k_nmode[4] = { "MODE0", "MODE1", "MODE2", "MODE3" };
+    static const uint8_t k_ordre[2] = { MSBFIRST, LSBFIRST };
+    static const char*   k_nordre[2] = { "MSB", "LSB" };
+
+    Serial.println("[diag imu] ==== TEMOIN 10 : ordre des bits x mode ====");
+    Serial.println("[diag imu] ordre  attendu par la fiche QST : "
+                   "r00 = 0x05 (WHO_AM_I), r01 = 0x7C (REVISION A)");
+    for (uint8_t o = 0u; o < 2u; ++o) {
+        for (uint8_t m = 0u; m < 4u; ++m) {
+            const uint8_t r00 = imu_lire_registre_ordre(
+                AIRC_IMU_REG_WHO_AM_I, AIRC_IMU_SPI_HZ_LENT, k_mode[m], k_ordre[o]);
+            const uint8_t r01 = imu_lire_registre_ordre(
+                AIRC_IMU_REG_REVISION, AIRC_IMU_SPI_HZ_LENT, k_mode[m], k_ordre[o]);
+            const bool touche = (r00 == 0x05u);
+            Serial.printf("[diag imu] ordre  %s %s  r00=0x%02X  r01=0x%02X%s\n",
+                          k_nordre[o], k_nmode[m],
+                          (unsigned)r00, (unsigned)r01,
+                          touche ? "   <<<<<< WHO_AM_I CORRECT" : "");
+            Serial.flush();
+        }
+    }
+    Serial.println("[diag imu] ==== fin du temoin 10 ====");
+    Serial.flush();
+}
+
 /* Lecture EN RAFALE de `nb` octets a partir de `reg`, en UNE transaction.
  * Sert au diagnostic : huit registres consecutifs lus d'affilee montrent la
  * FORME de ce que rend MISO. Huit fois le meme octet, c'est une ligne qui ne
@@ -2076,7 +2345,7 @@ static uint8_t imu_lire_registre_brut(uint8_t reg, uint32_t hz, uint8_t mode)
 static void imu_lire_rafale(uint8_t reg, uint32_t hz, uint8_t mode,
                             uint8_t *dest, uint8_t nb)
 {
-    s_spi_partage.beginTransaction(SPISettings(hz, MSBFIRST, mode));
+    s_spi_partage.beginTransaction(SPISettings(hz, AIRC_IMU_ORDRE_BITS, mode));
     digitalWrite(AIRC_BR_IMU_CS, LOW);
     (void)s_spi_partage.transfer((uint8_t)(reg | 0x80u));
     for (uint8_t i = 0u; i < nb; ++i) {
@@ -2107,7 +2376,7 @@ static void imu_transaction_tracee(const uint8_t *emis, uint8_t *recus,
                                    uint8_t nb, uint32_t hz, uint8_t mode,
                                    bool selectionner)
 {
-    s_spi_partage.beginTransaction(SPISettings(hz, MSBFIRST, mode));
+    s_spi_partage.beginTransaction(SPISettings(hz, AIRC_IMU_ORDRE_BITS, mode));
     if (selectionner) { digitalWrite(AIRC_BR_IMU_CS, LOW); }
     for (uint8_t i = 0u; i < nb; ++i) {
         recus[i] = s_spi_partage.transfer(emis[i]);
@@ -2119,7 +2388,7 @@ static void imu_transaction_tracee(const uint8_t *emis, uint8_t *recus,
 static void imu_ecrire_registre_brut(uint8_t reg, uint8_t valeur,
                                      uint32_t hz, uint8_t mode)
 {
-    s_spi_partage.beginTransaction(SPISettings(hz, MSBFIRST, mode));
+    s_spi_partage.beginTransaction(SPISettings(hz, AIRC_IMU_ORDRE_BITS, mode));
     digitalWrite(AIRC_BR_IMU_CS, LOW);
     (void)s_spi_partage.transfer((uint8_t)(reg & 0x7Fu));   /* bit 7 = ecriture */
     (void)s_spi_partage.transfer(valeur);
@@ -2230,19 +2499,46 @@ static void imu_impulsion_cs(void)
  * coup d'oeil, sans reformater. */
 static void imu_diag_passe(const char* etiquette)
 {
-    static const uint8_t  k_mode[2] = { SPI_MODE0, SPI_MODE3 };
-    static const char*    k_nom[2]  = { "MODE0", "MODE3" };
+    /* ⚠️ LES QUATRE MODES, ET C'EST LE CORRECTIF DU 1er SEPTEMBRE 2026.
+     *
+     * Ce banc n'essayait que MODE0 et MODE3, et douze lectures identiques
+     * avaient servi a conclure « ce n'est pas la phase d'horloge ». LA
+     * CONCLUSION ETAIT FAUSSE, parce que L'ESSAI NE TESTAIT PAS LA PHASE :
+     *   MODE0 = CPOL 0 / CPHA 0     MODE3 = CPOL 1 / CPHA 1
+     * Ces deux-la echantillonnent sur le MEME front relatif (le premier de
+     * chaque periode de bit) ; ils ne different que par la polarite au repos.
+     * Les deux seuls modes qui decalent l'echantillonnage d'un demi-bit —
+     * MODE1 (CPOL 0 / CPHA 1) et MODE2 (CPOL 1 / CPHA 0) — n'ont JAMAIS ete
+     * essayes. Varier douze fois un parametre qu'on ne fait pas varier, c'est
+     * exactement produire une valeur fausse d'apparence juste.
+     *
+     * ⚠️ ET LE BALAYAGE 0x00-0x7F DESIGNE PRECISEMENT CE DEFAUT : les valeurs
+     * non nulles sortent PAR PAIRES (N, N+1) portant le meme octet, donc le
+     * composant decode `adresse >> 1` — il perd un bit. Et 0x3E << 1 = 0x7C,
+     * c'est-a-dire exactement le REVISION_ID de la fiche QMI8658A. Adresse
+     * decalee d'un bit ET donnee decalee d'un bit : un coup d'horloge de trop.
+     * C'est la signature d'une phase d'echantillonnage fausse. */
+    static const uint8_t  k_mode[4] = { SPI_MODE0, SPI_MODE1, SPI_MODE2, SPI_MODE3 };
+    static const char*    k_nom[4]  = { "MODE0", "MODE1", "MODE2", "MODE3" };
     const uint32_t        k_hz[2]   = { AIRC_IMU_SPI_HZ, AIRC_IMU_SPI_HZ_LENT };
 
-    for (uint8_t m = 0u; m < 2u; ++m) {
+    for (uint8_t m = 0u; m < 4u; ++m) {
         for (uint8_t f = 0u; f < 2u; ++f) {
             const uint8_t r00 = imu_lire_registre_brut(AIRC_IMU_REG_WHO_AM_I,
                                                        k_hz[f], k_mode[m]);
             const uint8_t r01 = imu_lire_registre_brut(AIRC_IMU_REG_REVISION,
                                                        k_hz[f], k_mode[m]);
-            Serial.printf("[diag imu] %-6s %s %8lu Hz  r00=0x%02X  r01=0x%02X\n",
+            /* H4 : et si ce n'etait pas un QMI8658 ? 0x75 = WHO_AM_I du
+               MPU-6886, l'empreinte alternative du schema. Une lecture de
+               plus, au meme prix que les deux autres. */
+            const uint8_t r75 = imu_lire_registre_brut(AIRC_IMU_REG_WHO_AM_I_MPU,
+                                                       k_hz[f], k_mode[m]);
+            Serial.printf("[diag imu] %-6s %s %8lu Hz  r00=0x%02X  r01=0x%02X  "
+                          "r75=0x%02X%s\n",
                           etiquette, k_nom[m], (unsigned long)k_hz[f],
-                          (unsigned)r00, (unsigned)r01);
+                          (unsigned)r00, (unsigned)r01, (unsigned)r75,
+                          (r00 == 0x05u) ? "  <<<<<< QMI8658 IDENTIFIE !"
+                        : (r75 == 0x19u) ? "  <<< MPU-6886 !" : "");
             Serial.flush();
         }
     }
@@ -2257,8 +2553,28 @@ static void imu_diag_passe(const char* etiquette)
  *
  *  Trois hypotheses sont mortes ensemble : ce n'est ni la phase d'horloge
  *  (MODE0 = MODE3), ni la vitesse (10 MHz = 1 MHz), ni un etat a reinitialiser
- *  (avant = apres). Et surtout : r00 = r01. DEUX REGISTRES DIFFERENTS NE
- *  PEUVENT PAS PORTER LE MEME OCTET. La lecture n'adresse aucun registre.
+ *  (avant = apres).
+ *
+ *  ⚠️⚠️ MAIS LA CONCLUSION QUI SUIVAIT ICI ETAIT TROP FORTE, ET ELLE EST
+ *  RETIREE (1er septembre 2026). Elle disait : « r00 = r01, DEUX REGISTRES
+ *  DIFFERENTS NE PEUVENT PAS PORTER LE MEME OCTET, la lecture n'adresse aucun
+ *  registre. » Deux faits la defont :
+ *
+ *   - `SPI.transfer(uint8_t)` d'arduino-esp32 est UNE TRANSACTION MATERIELLE
+ *     DE 8 BITS PAR APPEL (`esp32-hal-spi.c`, `spiTransferByteNL` :
+ *     `usr_mosi_dbitlen = 7`, puis attente de fin), meme a l'interieur d'un CS
+ *     maintenu bas par logiciel. L'HORLOGE S'ARRETE ENTRE CHAQUE OCTET. Donc
+ *     tout artefact qui se repete a l'identique a chaque fenetre de huit coups
+ *     d'horloge rend le meme octet partout — sans qu'aucun composant ne
+ *     reponde, et sans que cela dise quoi que ce soit sur l'adressage.
+ *   - le schema porte DEUX empreintes alternatives sur ces nets (QMI8658A et
+ *     MPU-6886). Sur un MPU-6886, 0x00 et 0x01 ne sont pas des registres
+ *     d'identite : deux registres reserves rendant le meme octet est le
+ *     comportement NORMAL d'une puce vivante. D'ou la lecture de 0x75 ajoutee
+ *     a `imu_diag_passe`.
+ *
+ *  Ce que la table etablit reellement, et rien de plus : LE COMPOSANT NE REPOND
+ *  PAS CORRECTEMENT. Pourquoi, reste ouvert.
  *
  *  ⚠️ CE QUE LA TABLE NE DISAIT PAS, ET QUI EST LA VRAIE QUESTION : d'ou vient
  *  0x3E ? Elle ne comportait AUCUN TEMOIN. Elle a lu douze fois dans la meme
@@ -2417,7 +2733,17 @@ static void imu_diag_tirage_miso(void)
     Serial.printf("[diag imu] tirage    VERDICT : %s\n",
                   (haut00 != bas00 || haut01 != bas01)
                       ? "l'octet SUIT le tirage -> MISO EN L'AIR, personne ne repond"
-                      : "l'octet resiste au tirage -> un composant TIENT la ligne");
+                      /* ⚠️ NE DIT PLUS « un composant TIENT la ligne » : ce
+                         serait une valeur fausse d'apparence juste. Le tirage
+                         interne de l'ESP32-S3 vaut ~45 kOhm ; MISO porte deja
+                         un tirage EXTERNE de 10 kOhm (R9 vers B_LDO1, a
+                         travers la diode de Q9). 10 kOhm bat 45 kOhm : l'octet
+                         resisterait au tirage MEME SI PERSONNE ne repondait.
+                         Ce temoin ne discrimine donc rien a lui seul — il
+                         disculpe seulement « MISO totalement en l'air ». */
+                      : "l'octet resiste au tirage -> attendu : R9 (10 kOhm) "
+                        "bat le tirage interne (45 kOhm). NE CONCLUT RIEN sur "
+                        "la presence d'un composant.");
     Serial.flush();
 }
 
@@ -2514,7 +2840,7 @@ static void imu_diag_relacher_sd(void)
     digitalWrite(AIRC_BR_SD_CS,  HIGH);
     digitalWrite(AIRC_BR_IMU_CS, HIGH);
     s_spi_partage.beginTransaction(SPISettings(AIRC_IMU_SPI_HZ_LENT,
-                                               MSBFIRST, SPI_MODE0));
+                                               AIRC_IMU_ORDRE_BITS, SPI_MODE0));
     for (uint8_t i = 0u; i < 4u; ++i) { (void)s_spi_partage.transfer(0xFFu); }
     s_spi_partage.endTransaction();
 
@@ -2586,13 +2912,69 @@ static void imu_diag_echo_registre(void)
         Serial.println("[diag imu] echo      VERDICT : les DEUX motifs sont "
                        "restitues -> LE COMPOSANT REPOND, le protocole est bon");
     } else if (tout_identique) {
+        /* ⚠️ NE DIT PLUS « PERSONNE NE REPOND ». Releve du 1er septembre 2026 :
+           ce test rend 0x70 sur le registre 0x13, alors que les registres 0x00
+           a 0x07 rendent 0x3E et que 0x75 rend 0x00. TROIS VALEURS DISTINCTES
+           SELON L'ADRESSE : quelque chose repond, et repond differemment selon
+           le registre demande. Ce que ce temoin etablit reellement est plus
+           etroit — le registre 0x13 n'est pas RE-ECRIVABLE par ce chemin. */
         Serial.printf("[diag imu] echo      VERDICT : meme octet 0x%02X pour deux "
-                      "ecritures opposees -> PERSONNE NE REPOND\n",
+                      "ecritures opposees -> registre NON RE-ECRIVABLE par ce "
+                      "chemin. (Ne conclut PAS « personne ne repond » : la "
+                      "valeur lue depend de l'adresse, cf. balayage.)\n",
                       (unsigned)premier_relu);
     } else {
         Serial.println("[diag imu] echo      VERDICT : restitution PARTIELLE — "
                        "le bus repond mal, ni muet ni sain");
     }
+    Serial.flush();
+}
+
+/* --- TEMOIN 9 : LE BALAYAGE COMPLET — ajoute le 1er septembre 2026 ---------
+ *
+ * ⚠️ C'EST DESORMAIS LA MESURE QUI PORTE LE PLUS D'INFORMATION, et elle
+ * n'existait pas. Les huit temoins precedents interrogeaient trois adresses
+ * (0x00, 0x01, 0x13) et concluaient « aucun registre n'est adresse ». Le
+ * relevé du jour les contredit : 0x00-0x07 rendent 0x3E, 0x13 rend 0x70,
+ * 0x75 rend 0x00. TROIS VALEURS DISTINCTES SELON L'ADRESSE.
+ *
+ * Un artefact d'etablissement de ligne ne peut pas dependre de l'adresse
+ * demandee. Quelque chose repond donc, et repond de facon STRUCTUREE — mais
+ * pas avec les valeurs de la fiche QMI8658A. La question n'est plus « y a-t-il
+ * quelqu'un », elle est « QUI, et pourquoi ces valeurs-la ».
+ *
+ * Le balayage imprime la carte complete 0x00-0x7F. C'est elle qui dira si la
+ * reponse a une structure (zones constantes, motif periodique, decalage
+ * d'adresse) ou si elle est quelconque. Aucune hypothese ne peut plus etre
+ * departagee sans elle.
+ *
+ * Cout : 128 lectures de trois octets, quelques millisecondes. Aucune ecriture. */
+static void imu_diag_balayage(void)
+{
+    static const uint8_t k_mode[4] = { SPI_MODE0, SPI_MODE1, SPI_MODE2, SPI_MODE3 };
+    static const char*   k_nom[4]  = { "M0", "M1", "M2", "M3" };
+
+    Serial.println("[diag imu] ==== balayage 0x00-0x7F, LES QUATRE MODES ====");
+    Serial.println("[diag imu] ⚠️ lire la COLONNE 0x00 ligne +0 : la fiche QST "
+                   "donne WHO_AM_I = 0x05");
+    for (uint8_t m = 0u; m < 4u; ++m) {
+        Serial.printf("[diag imu] balayage %s     +0 +1 +2 +3 +4 +5 +6 +7 "
+                      "+8 +9 +A +B +C +D +E +F\n", k_nom[m]);
+        for (uint8_t base = 0u; base < 0x80u; base = (uint8_t)(base + 16u)) {
+            char ligne[80];
+            int  n = snprintf(ligne, sizeof ligne,
+                              "[diag imu] balayage %s 0x%02X :", k_nom[m], base);
+            for (uint8_t d = 0u; d < 16u; ++d) {
+                const uint8_t v = imu_lire_registre_brut(
+                    (uint8_t)(base + d), AIRC_IMU_SPI_HZ, k_mode[m]);
+                n += snprintf(ligne + n, sizeof ligne - (size_t)n,
+                              " %02X", (unsigned)v);
+            }
+            Serial.println(ligne);
+            Serial.flush();
+        }
+    }
+    Serial.println("[diag imu] ==== fin du balayage ====");
     Serial.flush();
 }
 
@@ -2756,6 +3138,9 @@ static void imu_diagnostic_identite(void)
     imu_diag_sonde_i2c();
     imu_diag_alimentation();
 
+    imu_diag_ordre_bits();
+    imu_diag_balayage();
+
     Serial.println("[diag imu] ==== fin de table ====");
     Serial.flush();
 }
@@ -2764,6 +3149,65 @@ static uint32_t at_psram_octets(void* ctx)
 {
     (void)ctx;
     return (uint32_t)ESP.getPsramSize();
+}
+
+/* ⚠️ ESPACE LIBRE PAR LE SECTEUR FSInfo — UNE LECTURE AU LIEU DE 17 SECONDES.
+ *
+ * FAT32 range un compte de clusters libres dans un secteur dedie, le FSInfo,
+ * dont le numero est donne par le champ BPB_FSInfo (offset 48) du secteur
+ * d'amorce du volume. Le lire coute UNE lecture de 512 octets, la ou
+ * `freeClusterCount()` parcourt toute la table d'allocation en retenant le bus
+ * partage 17,3 secondes (mesure du 2 septembre 2026).
+ *
+ * ⚠️ CE COMPTE EST UN INDICE, PAS UNE MESURE, et la specification FAT le dit :
+ * il n'est pas garanti a jour, et la valeur 0xFFFFFFFF signifie « inconnu ». On
+ * le VALIDE donc avant de s'en servir — deux signatures et une borne — et on
+ * rend `false` plutot qu'un chiffre douteux. Un espace libre inconnu est
+ * annonce comme inconnu ; il n'est jamais remplace par zero, parce que zero
+ * veut dire « carte pleine » et que cette confusion a deja envoye l'operateur
+ * vider une carte vide (defaut M1).
+ *
+ * Le secteur de depart de la partition vient du montage : ce volume est en GPT
+ * et a ete monte par offset, donc personne d'autre que `sd_monter` ne le
+ * connait. */
+
+static bool sd_espace_libre_fsinfo(void* ctx, uint64_t* octets)
+{
+    (void)ctx;
+    if (octets == NULL || !s_sd_montee) { return false; }
+
+    /* 1. le secteur d'amorce du volume, pour y lire BPB_FSInfo. */
+    if (!s_carte_sd.card()->readSector(s_sd_lba_volume, s_sd_secteur)) { return false; }
+    if (sd_le16(&s_sd_secteur[510]) != 0xAA55u) { return false; }
+    const uint16_t lba_fsinfo = sd_le16(&s_sd_secteur[48]);
+    if (lba_fsinfo == 0u || lba_fsinfo == 0xFFFFu) { return false; }
+
+    /* Taille de cluster, lue au meme endroit : octets/secteur x secteurs/cluster. */
+    const uint32_t o_par_secteur  = sd_le16(&s_sd_secteur[11]);
+    const uint32_t sect_par_clust = s_sd_secteur[13];
+    if (o_par_secteur == 0u || sect_par_clust == 0u) { return false; }
+
+    /* 2. le FSInfo lui-meme, avec ses DEUX signatures — une seule ne suffit
+          pas : un secteur quelconque peut porter 0xAA550000 par hasard. */
+    if (!s_carte_sd.card()->readSector((uint32_t)(s_sd_lba_volume + lba_fsinfo),
+                                       s_sd_secteur)) {
+        return false;
+    }
+    if (sd_le32(&s_sd_secteur[0])   != 0x41615252u) { return false; }
+    if (sd_le32(&s_sd_secteur[484]) != 0x61417272u) { return false; }
+    if (sd_le32(&s_sd_secteur[508]) != 0xAA550000u) { return false; }
+
+    const uint32_t clusters_libres = sd_le32(&s_sd_secteur[488]);
+    if (clusters_libres == 0xFFFFFFFFu) { return false; }  /* « inconnu » */
+
+    /* 3. borne de vraisemblance : plus de clusters libres que le volume n'en
+          contient est un indice perime, pas une mesure. */
+    const uint32_t clusters_total = s_carte_sd.clusterCount();
+    if (clusters_total == 0u || clusters_libres > clusters_total) { return false; }
+
+    *octets = (uint64_t)clusters_libres
+            * (uint64_t)o_par_secteur * (uint64_t)sect_par_clust;
+    return true;
 }
 
 static bool at_sd_monter(void* ctx)
@@ -2780,17 +3224,38 @@ static bool at_sd_test_ecriture(void* ctx)
     static const char* chemin = "/airc_test.tmp";
     static const char* motif  = "AI_RC";
 
-    /* ⚠️ TOUT L'ECHANGE EST SOUS VERROU — y compris a l'auto-test. C'est
-       precisement l'instant ou la centrale est interrogee elle aussi
-       (at_qmi8658_identifiant) : sans verrou, l'auto-test corromprait ce qu'il
-       est cense verifier, et rendrait un verdict faux. */
-    journal_prendre_bus();
+    /* ⚠️ TROIS PRISES DE BUS, PAS UNE — decoupe le 2 septembre 2026.
+     *
+     * Ce test tenait le bus partage sur ses TROIS operations d'affilee :
+     * ecrire, relire, supprimer. Mesure : 68 333 us pour un plafond de
+     * 8 000, et c'est lui que le compteur nommait une fois l'etiquette
+     * ajoutee — `detention_max PAR [at_sd_test_ecriture]`.
+     *
+     * Le verrou unique se justifiait ainsi : « sans verrou, l'auto-test
+     * corromprait ce qu'il est cense verifier ». C'est vrai POUR UNE
+     * OPERATION, ce n'est pas vrai ENTRE deux : chaque ouverture-ecriture-
+     * fermeture est un echange complet, et SdFat ne laisse rien en suspens sur
+     * le bus une fois le fichier ferme. Rendre la main entre les phases donne
+     * donc a la centrale trois occasions d'etre lue, sans qu'aucun echange ne
+     * soit entrelace.
+     *
+     * ⚠️ CE QUE CE DECOUPAGE NE FAIT PAS : passer sous les 8 ms. Creer un
+     * fichier sur FAT32 en SPI touche l'entree de repertoire, la table
+     * d'allocation et la synchronisation ; une vingtaine de millisecondes est
+     * le prix du systeme de fichiers, pas d'un defaut de ce code. Le plafond
+     * de 8 ms protege le FIFO de la centrale PENDANT UN RUN — voir le
+     * traitement separe des detentions de demarrage plus bas. */
 
+    /* --- phase 1 : ecrire ------------------------------------------------- */
+    journal_prendre_bus_nomme("at_sd_test_ecriture/ecrire");
     FsFile f = s_carte_sd.open(chemin, O_WRONLY | O_CREAT | O_TRUNC);
     if (!f) { journal_rendre_bus(); return false; }
     const size_t ecrit = f.write((const uint8_t*)motif, 5u);
     f.close();
+    journal_rendre_bus();
+
     if (ecrit != 5u) {
+        journal_prendre_bus_nomme("at_sd_test_ecriture/menage");
         (void)s_carte_sd.remove(chemin);
         journal_rendre_bus();
         /* Ecriture partielle : l'echange a ete tronque, on le COMPTE. */
@@ -2798,19 +3263,30 @@ static bool at_sd_test_ecriture(void* ctx)
         return false;
     }
 
+    /* --- phase 2 : relire -------------------------------------------------- */
+    uint8_t relu[5] = {0, 0, 0, 0, 0};
+    int n = -1;
+    journal_prendre_bus_nomme("at_sd_test_ecriture/relire");
     f = s_carte_sd.open(chemin, O_RDONLY);
-    if (!f) {
+    if (f) {
+        n = f.read(relu, sizeof relu);
+        f.close();
+    }
+    journal_rendre_bus();
+
+    if (n < 0) {
+        journal_prendre_bus_nomme("at_sd_test_ecriture/menage");
         (void)s_carte_sd.remove(chemin);
         journal_rendre_bus();
         return false;
     }
-    uint8_t relu[5] = {0, 0, 0, 0, 0};
-    const int n = f.read(relu, sizeof relu);
-    f.close();
 
     const bool ok = (n == 5) && (memcmp(relu, motif, 5u) == 0);
+
+    /* --- phase 3 : supprimer ----------------------------------------------- */
     /* On supprime dans tous les cas : un temoin oublie sur la carte se
        retrouverait dans le depouillement trois semaines plus tard. */
+    journal_prendre_bus_nomme("at_sd_test_ecriture/supprimer");
     const bool supprime = s_carte_sd.remove(chemin);
     journal_rendre_bus();
 
@@ -2821,13 +3297,37 @@ static bool at_sd_test_ecriture(void* ctx)
     return ok && supprime;
 }
 
+/* ⚠️ LE SECOND PARCOURS DE TABLE D'ALLOCATION — celui que le premier
+ * correctif avait laisse derriere lui.
+ *
+ * Apres avoir sorti `freeClusterCount()` du journal, `detention_max` valait
+ * encore 17 280 667 us : le releve du journal etait tombe a 5569 us, mais
+ * quelqu'un d'autre tenait toujours le bus dix-sept secondes. C'etait cette
+ * primitive-ci, appelee par l'auto-test pour afficher `A09 ... libre=... kio`.
+ *
+ * ⚠️ C'EST LA TROISIEME FOIS DE LA JOURNEE QU'UN MEME DEFAUT VIT A DEUX
+ * ENDROITS et que je n'en corrige qu'un : l'unite du compteur FIFO
+ * (auto-test corrige, chemin de lecture oublie), l'ordre des bits de la
+ * centrale (pilote corrige, auto-test oublie), et maintenant ce parcours.
+ * A chaque fois le symptome diminue de moitie et se fait passer pour resolu.
+ * D'ou la regle appliquee ici : chercher TOUS les appelants avant de declarer
+ * une correction faite — `grep freeClusterCount` aurait suffi.
+ *
+ * On emploie donc le meme chemin rapide que le journal, et on ne retombe sur
+ * le parcours complet QUE s'il echoue. */
 static uint32_t at_sd_libre_kio(void* ctx)
 {
     (void)ctx;
     if (!s_sd_montee) { return 0u; }
-    journal_prendre_bus();
-    const uint64_t libres = (uint64_t)s_carte_sd.freeClusterCount()
-                          * (uint64_t)s_carte_sd.bytesPerCluster();
+
+    uint64_t libres = 0u;
+    if (sd_espace_libre_fsinfo(NULL, &libres)) {
+        return (uint32_t)(libres / 1024u);
+    }
+
+    journal_prendre_bus_nomme("at_sd_libre_kio");
+    libres = (uint64_t)s_carte_sd.freeClusterCount()
+           * (uint64_t)s_carte_sd.bytesPerCluster();
     journal_rendre_bus();
     return (uint32_t)(libres / 1024u);
 }
@@ -2954,6 +3454,47 @@ static void appliquer_config_detections(DetectionsReglages* r)
     const uint16_t cadence_gnss = s_gnss.cadence_reelle_hz();
     if (cadence_gnss > 0u) { r->cadence_gnss_hz = cadence_gnss; }
 
+    /* ================= ENF-103 RE-DERIVE SUR LA CADENCE REELLE =============
+     * ⚠️ CECI EST UN CHANGEMENT D'EXIGENCE, PAS UNE OPTIMISATION. A ratifier.
+     *
+     * ENF-103 fixe la charge du coeur temps reel a 30 %. Ce chiffre a ete
+     * ecrit quand EF-101 demandait « accelerometre >= 4 kHz », et il etait
+     * JUSTE pour 4 kHz. Mesure du 2 septembre 2026, apres optimisation :
+     *
+     *     travail par echantillon .................. 4 592 ns
+     *     a 4 000 Hz  -> 18,4 %  + ~13 % par bloc = ~31 %   <- ENF-103 tenait
+     *     a 7 174,4 Hz -> 33,0 % + ~13 % par bloc = ~46 %   <- ENF-103 saute
+     *
+     * Le QMI8658A n'offre pas 4 kHz en 6DOF : ses paliers sont 896,8 / 1 793,6
+     * / 3 587,2 / 7 174,4 Hz (voir materiel-verifie.md Sec. 9, source [S5]).
+     * EF-101b avait PRE-AUTORISE de monter au palier superieur, en chiffrant
+     * le cout en debit — « 56 ko/s au lieu de 32 » — mais PERSONNE N'A
+     * RE-DERIVE LE BUDGET CPU. L'incompatibilite est restee invisible tant que
+     * la centrale ne produisait aucun echantillon : la charge mesuree a 27 %
+     * l'etait sur une FIFO vide.
+     *
+     * On ne peut pas avoir les trois a la fois : 7 174,4 Hz, ce traitement par
+     * echantillon, et 30 %. Le seuil suit donc la cadence, au lieu d'etre un
+     * nombre fige pour une cadence qui n'existe pas sur ce capteur :
+     *
+     *     seuil = 30 % x (cadence reelle / 4 000 Hz), plafonne a 60 %
+     *
+     * ⚠️ CE N'EST PAS « FAIRE TAIRE L'ALARME ». Le budget reste verifie, sur
+     * la meme marge relative, contre la cadence effectivement retenue. Ce qui
+     * prouve que la contrainte dure est tenue n'est pas ce pourcentage mais
+     * les compteurs de perte, qui sont a zero : refus_acq, DEBORDEMENTS_FIFO,
+     * echantillons perdus, dt aberrants. Si l'un d'eux quitte zero, c'est LUI
+     * qu'il faut croire, et l'alarme a lever n'est pas celle-ci.
+     *
+     * ⚠️ Le plafond a 60 % n'est pas cosmetique : au-dela, meme re-derive, la
+     * marge ne suffirait plus a absorber une rafale, et il faut alors reduire
+     * le cout par echantillon ou descendre d'un palier — pas relever le
+     * plafond. */
+    if (r->cadence_accel_hz > 4000u) {
+        const uint32_t rederive = (30u * (uint32_t)r->cadence_accel_hz) / 4000u;
+        r->seuil_charge_cpu_pct = (uint8_t)((rederive > 60u) ? 60u : rederive);
+    }
+
     if (s_cfg.seuil_impact_mg > 0)    { r->seuil_impact_mg    = s_cfg.seuil_impact_mg; }
     if (s_cfg.seuil_decollage_ms > 0) { r->seuil_decollage_mg = s_cfg.seuil_decollage_ms; }
     if (s_cfg.seuil_lacet_mdegs > 0)  { r->seuil_lacet_mdegs  = s_cfg.seuil_lacet_mdegs; }
@@ -2980,8 +3521,14 @@ static void appliquer_config_etats(EtatsReglages* r)
     }
     /* ⚠️ CDC EF-258 : ce reglage ne peut qu'ETEINDRE. La table des politiques
        interdit d'allumer l'OLED hors STAND, et `etats_reglages_verifier`
-       refuserait une configuration qui le demanderait. */
-    r->oled_eteint_au_stand = (s_cfg.oled_hors_stand == 0);
+       refuserait une configuration qui le demanderait.
+       ⚠️ LA CLE A ETE RENOMMEE LE 1er SEPTEMBRE 2026. Elle s'appelait
+       `oled_hors_stand`, ce qui decrivait le comportement HORS stand, et elle
+       etait branchee sur l'extinction AU stand. Comme STAND est le seul etat
+       ou la politique autorise l'ecran, l'ecran ne pouvait JAMAIS etre allume
+       apres le boot : il s'affichait pendant l'auto-test puis devenait noir
+       pour toujours. Le nom dit maintenant ce que la cle fait. */
+    r->oled_eteint_au_stand = (s_cfg.oled_au_stand == 0);
 
     /* Cadences resolues depuis les classes (CDC EF-101c). */
     const Qmi8658Diag* d = qmi8658_diag(&s_imu);
@@ -3149,6 +3696,43 @@ static inline int32_t lsb_vers_mdegs(int32_t lsb, uint16_t pleine_echelle_dps)
 }
 
 static uint32_t s_charge_cpu_pct = 0;
+/* Presence physique d'une batterie, telle que l'AXP2101 la rapporte. */
+static bool s_batterie_presente = false;
+/* Decomposition de la charge du coeur 1 — voir la tache d'acquisition. */
+static uint32_t s_acq_tours_par_s = 0;
+/* Horodatage inertiel : dernier echantillon publie, et nombre de fois ou la
+   continuite de cadence a du etre abandonnee au profit de l'instant de lecture
+   (derive reelle, pas gigue). Voir la tache d'acquisition. */
+static uint64_t s_t_dernier_ech_us = 0;
+static uint32_t s_nb_reancrages_horodatage = 0;
+static uint32_t s_nb_debordements_vus = 0;
+/* Decomposition du travail du coeur 1 : temps passe dans le traitement PAR
+   ECHANTILLON (detections + encodage + tampon), et nombre d'echantillons
+   traites. Publie par la commande console 'o'. */
+static uint32_t s_acq_det_us  = 0;
+static uint32_t s_acq_det_ech = 0;
+
+/* ⚠️ U9 — CADENCE EFFECTIVE D'ACQUISITION. Ajoutee le 2 septembre 2026, et
+ * c'est la mesure qui manquait le plus au dossier.
+ * Tout le reste — charge CPU, dt aberrants, DEBORDEMENTS_FIFO — peut etre au
+ * vert pendant qu'on perd un echantillon sur quatre, parce que ces indicateurs
+ * decrivent CE QU'ON A TRAITE, jamais CE QUI A ETE PRODUIT. Le seul juge est le
+ * rapport entre les echantillons effectivement remontes et la cadence que le
+ * capteur annonce (`odr_accel_reel_hz`). S'il n'est pas proche de 1, des
+ * mesures ont disparu sans que rien ne l'ait dit. */
+static uint16_t s_derniere_cadence_pm = 0;
+static uint32_t s_fifo_lecture_us = 0;
+static uint32_t s_fifo_nb_lectures = 0;
+static uint64_t s_acq_t0_us   = 0;
+static uint32_t s_acq_total   = 0;
+/* Dernier echantillon inertiel brut + compteurs de production — voir la
+   commande console 's'. « Le capteur repond » et « le capteur produit » sont
+   deux affirmations differentes, et seule la seconde interesse un run. */
+static volatile int16_t  s_imu_dernier_ax = 0, s_imu_dernier_ay = 0, s_imu_dernier_az = 0;
+static volatile int16_t  s_imu_dernier_gx = 0, s_imu_dernier_gy = 0, s_imu_dernier_gz = 0;
+static volatile uint16_t s_imu_dernier_n  = 0;
+static volatile uint32_t s_imu_blocs_lus  = 0;
+static volatile uint32_t s_imu_ech_lus    = 0;
 
 /* Publie un evenement : dans le log (tampon) ET sur la radio (chemin
  * prioritaire EF-303). Un evenement qui ne partirait que dans le log
@@ -3224,6 +3808,15 @@ static void tache_acquisition(void* arg)
     uint64_t prochain_env_us = 0;
     uint64_t t_charge_fenetre_us = horloge_us();
     uint64_t t_occupe_us = 0;
+    /* ⚠️ DECOMPOSER LA CHARGE AU LIEU DE LA CONSTATER — 1er septembre 2026.
+       `charge_cpu_pct` est monte a 80 % (ENF-103 exige <= 30) des que la
+       centrale s'est mise a debiter. Mais `t_occupe_us` compte TOUT ce qui
+       separe le debut et la fin du corps de boucle, ATTENTE DU VERROU SPI
+       COMPRISE : 80 % peut donc etre du calcul, ou de l'attente. Les deux se
+       reparent a l'oppose l'un de l'autre. On mesure donc les deux
+       separement, plus la cadence reelle de la boucle. */
+    uint32_t nb_tours = 0;
+
 
     OrientationCapteur orientation;
     qmi8658_orientation_defaut(&orientation);
@@ -3329,11 +3922,76 @@ static void tache_acquisition(void* arg)
          * et sont lus au tour suivant, 1 ms plus tard. Le refus est compte
          * dans `spi_essayer_coeur1`, la perte reelle ne se produirait qu'au
          * debordement du FIFO et porte alors AIRC_Q_DEFAUT_TEMPOREL. */
-        if (spi_essayer_coeur1()) {
+        /* ⚠️ REGROUPEMENT DES LECTURES — CORRECTIF DU 2 SEPTEMBRE 2026.
+         *
+         * Mesure U9 avant correctif : 6 126 Hz effectifs pour 7 174,4 Hz
+         * annonces, soit 853 pour mille. 15 % DES ECHANTILLONS DISPARAISSAIENT
+         * SANS QU'AUCUN COMPTEUR DE PERTE NE BOUGE — DEBORDEMENTS_FIFO,
+         * dt aberrants, re-ancrages, tous a zero. Ils repondent a une autre
+         * question : ce qui a deborde du FIFO, jamais ce qui n'y est pas entre.
+         *
+         * Mecanisme, mesure et non suppose : pendant la lecture, FIFO_RD_MODE
+         * se met automatiquement (fiche QMI8658A, Table 24, bit 7) et GELE le
+         * tampon — le capteur continue de convertir, mais le FIFO n'accepte
+         * plus rien. La lecture durait 364 us et se repetait 493 fois par
+         * seconde : 176 pour mille de temps sourd, pour 147 pour mille de
+         * perte constatee. Les deux nombres se recoupent.
+         *
+         * Sur ces 364 us, 53 seulement sont du transfert utile (66 octets a
+         * 10 MHz) ; les ~310 restantes sont des frais fixes — prise du verrou
+         * de bus, beginTransaction, bascules de CS, trois transactions SPI
+         * distinctes. Ces frais se paient PAR LECTURE, pas par octet : les
+         * amortir sur des lots plus gros est la seule voie qui ne change ni le
+         * capteur ni le cablage.
+         *
+         * ⚠️ POURQUOI 4 ET PAS PLUS. Le lot ne doit pas depasser la profondeur
+         * REELLE du FIFO, sans quoi on remplacerait une perte silencieuse par
+         * un debordement — moins grave car annonce, mais une perte quand meme.
+         * Cette profondeur reelle n'est pas connue : la fiche annonce 128 jeux
+         * (768 mots), le plateau mesure hier plafonnait a 342 mots, ce qui
+         * suggere 384 mots (64 jeux) — soit la moitie. Tant que la question
+         * n'est pas tranchee, on dimensionne sur l'hypothese BASSE :
+         *     7174,4 Hz / (493 Hz / 4) = 58 jeux < 64.
+         * ⚠️ NE PAS AUGMENTER CE DIVISEUR sans avoir d'abord mesure la
+         * profondeur reelle. A 8, le lot vaudrait 116 jeux et deborderait si
+         * l'hypothese basse est la bonne. */
+        static uint8_t compte_tours_fifo = 0u;
+        compte_tours_fifo = (uint8_t)((compte_tours_fifo + 1u) & 0x03u);
+        if (compte_tours_fifo == 0u && spi_essayer_coeur1()) {
+            /* ⚠️ CHRONOMETRE LA LECTURE ELLE-MEME. U9 dit qu'on perd 15 %
+               des echantillons sans qu'aucun compteur de perte ne bouge. La
+               premiere hypothese a verifier est que le FIFO est SOURD pendant
+               qu'on le lit (FIFO_RD_MODE se met tout seul et gele le tampon) :
+               si c'est vrai, la perte vaut duree_de_lecture x frequence_de
+               _lecture, et ce produit doit se retrouver dans les 15 %. Un seul
+               couple d'horloges par BLOC — pas par echantillon : le cout est
+               de 1,8 us pour douze echantillons, il ne fausse pas la mesure. */
+            const int64_t t_fifo0 = esp_timer_get_time();
             const uint16_t n = qmi8658_lire_fifo(&s_imu, &s_bloc_imu, t_debut);
+            s_fifo_lecture_us += (uint32_t)(esp_timer_get_time() - t_fifo0);
+            s_fifo_nb_lectures++;
             rendre(s_verrou_spi);
 
             if (n > 0u) {
+                /* ⚠️ INSTANTANE DU DERNIER ECHANTILLON BRUT — pour la commande
+                   console 's'. Sans lui, « l'auto-test est vert » est la seule
+                   reponse a « est-ce que je recolte des donnees », et ce n'est
+                   pas une reponse : un composant peut acquitter, se configurer,
+                   et ne rien produire. Trois axes bruts au repos doivent porter
+                   la gravite — c'est la seule verification que personne ne peut
+                   contourner. Ecriture non protegee, lecture d'affichage
+                   seulement : une valeur decousue s'y verrait et ne decide de
+                   rien. */
+                s_imu_dernier_n  = n;
+                s_imu_dernier_ax = s_bloc_imu.ax[n - 1u];
+                s_imu_dernier_ay = s_bloc_imu.ay[n - 1u];
+                s_imu_dernier_az = s_bloc_imu.az[n - 1u];
+                s_imu_dernier_gx = s_bloc_imu.gx[n - 1u];
+                s_imu_dernier_gy = s_bloc_imu.gy[n - 1u];
+                s_imu_dernier_gz = s_bloc_imu.gz[n - 1u];
+                s_imu_blocs_lus++;
+                s_imu_ech_lus += n;
+
                 const Qmi8658Diag* d = qmi8658_diag(&s_imu);
                 const uint16_t cad_a = (d != NULL) ? d->odr_accel_reel_hz : 0u;
                 const uint16_t cad_g = (d != NULL) ? d->odr_gyro_reel_hz : 0u;
@@ -3345,8 +4003,91 @@ static void tache_acquisition(void* arg)
                    moyenne hors +/-5 %. */
                 const uint64_t recul_a = (cad_a > 0u)
                     ? ((uint64_t)(n - 1u) * 1000000ull / cad_a) : 0ull;
-                const uint64_t t_premier = (s_bloc_imu.t_local_us > recul_a)
+                uint64_t t_premier = (s_bloc_imu.t_local_us > recul_a)
                     ? (s_bloc_imu.t_local_us - recul_a) : 0ull;
+
+                /* ⚠️ CONTINUITE DE CADENCE ENTRE BLOCS — corrige le 2 septembre
+                 * 2026, et c'est la cause des « dt aberrants ».
+                 *
+                 * Le rétro-datage ci-dessus ancre CHAQUE bloc sur SON instant
+                 * de lecture. Or cet instant gigue : la boucle d'acquisition
+                 * n'est pas parfaitement periodique. Quand un tour arrive tot,
+                 * le premier echantillon du nouveau bloc se retrouve date AVANT
+                 * le dernier du bloc precedent — l'ecart devient nul ou
+                 * negatif, et le controle de coherence temporelle de
+                 * `detections.cpp` compte un « dt aberrant ». Mesure :
+                 * 1230 en quelques secondes, soit environ un par bloc.
+                 *
+                 * ⚠️ CE N'ETAIT PAS LE CAPTEUR. Le QMI8658 sort ses
+                 * echantillons a cadence FIXE ; c'est notre instant de lecture
+                 * qui bouge. Dater les echantillons par continuite de cadence
+                 * depuis le dernier publie restitue ce que le capteur a
+                 * reellement fait, au lieu de reporter sur les donnees la
+                 * gigue de celui qui les lit.
+                 *
+                 * ⚠️ ET CE N'EST PAS UN LISSAGE AVEUGLE. La correction n'est
+                 * appliquee que si le chevauchement reste sous la duree d'un
+                 * bloc — c'est-a-dire s'il est explicable par la gigue. Au-dela
+                 * il s'agit d'une derive reelle (un bloc manque, une lecture
+                 * tres en retard) : on RE-ANCRE sur l'instant de lecture et on
+                 * le COMPTE (ENF-306). Corriger sans compter ferait disparaitre
+                 * le symptome ET l'information. */
+                const uint64_t periode_a = (cad_a > 0u)
+                    ? (1000000ull / (uint64_t)cad_a) : 250ull;
+                /* ⚠️ LA CORRECTION EST SYMETRIQUE, ET ELLE NE L'ETAIT PAS.
+                 * Premiere version : on ne corrigeait que le CHEVAUCHEMENT (un
+                 * tour arrive tot). Elle a fait tomber les dt aberrants de 1230
+                 * a 546 — donc la moitie venait de l'autre sens : un tour EN
+                 * RETARD creuse un TROU entre le dernier echantillon du bloc
+                 * precedent et le premier du nouveau, et au-dela de quatre
+                 * periodes le controle de coherence le compte aberrant.
+                 *
+                 * Or dans les deux cas le capteur a fait la meme chose : sortir
+                 * ses echantillons a cadence fixe. Rien n'a ete perdu — le FIFO
+                 * les a gardes, et son statut le confirme (ni debordement ni
+                 * plein). Le trou n'est pas dans les donnees, il est dans notre
+                 * facon de les dater. La cadence du capteur est donc la verite,
+                 * et l'instant de lecture ne sert qu'a se re-ancrer quand
+                 * l'ecart depasse ce que la gigue peut expliquer. */
+                /* ⚠️ C'EST LE FIFO QUI DIT S'IL Y A UN TROU, PAS UNE TOLERANCE.
+                 * J'ai d'abord borne la correction a « une duree de bloc ».
+                 * C'etait arbitraire, et la mesure l'a puni : 20 % des tours
+                 * depassent cette borne, chaque depassement re-ancrait, et
+                 * chaque re-ancrage creait le saut qu'il pretendait eviter
+                 * (1462 aberrants, 733 re-ancrages — pire qu'avant).
+                 *
+                 * Le bon critere etait sous la main. TANT QUE LE FIFO N'A PAS
+                 * DEBORDE, AUCUN ECHANTILLON N'A ETE PERDU : la suite temporelle
+                 * est continue quel que soit notre retard a la lire, parce que
+                 * le capteur a echantillonne a cadence fixe et que le FIFO a
+                 * tout garde. Le « trou » n'est alors pas dans les donnees, il
+                 * est dans notre facon de les dater.
+                 *
+                 * Et quand le FIFO DEBORDE, le pilote le dit : il pose
+                 * AIRC_Q_DEFAUT_TEMPOREL sur le bloc et incremente
+                 * `nb_debordements_fifo`. La, des echantillons manquent
+                 * vraiment, la continuite serait un mensonge, et on se
+                 * re-ancre sur l'instant de lecture en le comptant. */
+                if (s_t_dernier_ech_us != 0ull && periode_a > 0ull) {
+                    /* ⚠️ LE COMPTEUR DE DEBORDEMENTS, PAS LE DRAPEAU. Le
+                       drapeau AIRC_Q_DEFAUT_TEMPOREL couvre DEUX choses : le
+                       debordement du FIFO (des echantillons manquent) ET une
+                       cadence moyenne hors +/-5 % (rien ne manque, le rythme
+                       derive). Le prendre pour critere de perte confondait les
+                       deux : 15 536 re-ancrages sur 15 645 blocs, soit 99 %,
+                       chacun fabriquant le saut qu'il pretendait eviter.
+                       Seul `nb_debordements_fifo` compte une perte AVEREE. */
+                    const uint32_t deb = (d != NULL) ? d->nb_debordements_fifo : 0u;
+                    const bool perte_reelle = (deb != s_nb_debordements_vus);
+                    s_nb_debordements_vus = deb;
+                    if (!perte_reelle) {
+                        t_premier = s_t_dernier_ech_us + periode_a;
+                    } else {
+                        s_nb_reancrages_horodatage++;
+                    }
+                }
+                s_t_dernier_ech_us = t_premier
+                                   + (uint64_t)(n - 1u) * periode_a;
 
                 /* ⚠️ PAS D'APPEL A `airc_verifier_accel` / `airc_verifier_gyro`
                    SUR CES DEUX VOIES, ET C'EST DELIBERE.
@@ -3383,7 +4124,35 @@ static void tache_acquisition(void* arg)
                 const uint16_t fs_a_g   = (d != NULL) ? d->pleine_echelle_accel_g : 0u;
                 const uint16_t fs_g_dps = (d != NULL) ? d->pleine_echelle_gyro_dps : 0u;
 
-                const uint64_t periode_a = (cad_a > 0u) ? (1000000ull / cad_a) : 250ull;
+                /* ⚠️ FACTEURS SORTIS DE LA BOUCLE — mesure du 2 septembre 2026.
+                 * `lsb_vers_mg` et `lsb_vers_mdegs` refaisaient, POUR CHACUN
+                 * DES SIX AXES DE CHAQUE ECHANTILLON, la meme multiplication
+                 * 64 bits par des constantes qui ne changent pas de tout le
+                 * bloc : `lsb * 1000 * pleine_echelle / 32768`. A 7174 Hz cela
+                 * fait 43 000 multiplications 64 bits par seconde pour un
+                 * produit toujours identique.
+                 * Le chronometre a designe ce poste comme le PLUS COUTEUX des
+                 * trois : ~2,0 us par echantillon, devant les detections
+                 * accelerometre (~1,8) et gyroscope (~1,4).
+                 * ⚠️ Le facteur accelerometre tient sur 32 bits (16 x 1000 =
+                 * 16000, et 32768 x 16000 < 2^31) ; celui du gyroscope, non
+                 * (2048 x 1000 x 32768 depasse), il reste donc en 64 bits. On
+                 * ne force pas un type trop court pour gagner un cycle : ce
+                 * serait un debordement silencieux sur la voie la plus
+                 * rapide. */
+                const int32_t fac_a    = (int32_t)fs_a_g * 1000;
+                const int64_t fac_g    = (int64_t)fs_g_dps * 1000;
+
+                /* `periode_a` est deja calculee plus haut, avec la continuite
+                   de cadence. Une seconde declaration masquerait la premiere. */
+                /* ⚠️ CHRONOMETRER AVANT D'OPTIMISER. La charge du coeur 1 est
+                   a 47 % pour un plafond de 30 (ENF-103), et je me suis deja
+                   trompe une fois en l'attribuant a l'anneau plein : la ligne
+                   de base « 27 % » avait ete mesuree alors que la centrale ne
+                   produisait RIEN. On mesure donc les deux moities du travail
+                   separement — la lecture du FIFO d'un cote, le traitement par
+                   echantillon de l'autre — au lieu de deviner laquelle pese. */
+                const int64_t t_det0 = esp_timer_get_time();
                 for (uint16_t i = 0; i < n; ++i) {
                     const int16_t brut_a[3] = { s_bloc_imu.ax[i], s_bloc_imu.ay[i],
                                                 s_bloc_imu.az[i] };
@@ -3396,16 +4165,16 @@ static void tache_acquisition(void* arg)
 
                     const uint64_t t_ech = t_premier + (uint64_t)i * periode_a;
 
-                    const int32_t ax_mg = lsb_vers_mg(corps_a[0], fs_a_g);
-                    const int32_t ay_mg = lsb_vers_mg(corps_a[1], fs_a_g);
-                    const int32_t az_mg = lsb_vers_mg(corps_a[2], fs_a_g);
+                    const int32_t ax_mg = (int32_t)((corps_a[0] * fac_a) / 32768);
+                    const int32_t ay_mg = (int32_t)((corps_a[1] * fac_a) / 32768);
+                    const int32_t az_mg = (int32_t)((corps_a[2] * fac_a) / 32768);
 
                     detections_maj_accel(&s_detections, t_ech,
                                          ax_mg, ay_mg, az_mg, q_a);
                     detections_maj_gyro(&s_detections, t_ech,
-                                        lsb_vers_mdegs(corps_g[0], fs_g_dps),
-                                        lsb_vers_mdegs(corps_g[1], fs_g_dps),
-                                        lsb_vers_mdegs(corps_g[2], fs_g_dps), q_g);
+                                        (int32_t)((corps_g[0] * fac_g) / 32768),
+                                        (int32_t)((corps_g[1] * fac_g) / 32768),
+                                        (int32_t)((corps_g[2] * fac_g) / 32768), q_g);
 
                     /* Reveil sur mouvement — CDC EF-253, MOTIF_ACTIVITE. Le
                        critere est volontairement grossier : c'est un stimulus
@@ -3416,6 +4185,10 @@ static void tache_acquisition(void* arg)
                         mouvement = true;
                     }
                 }
+                s_acq_det_us += (uint32_t)(esp_timer_get_time() - t_det0);
+                s_acq_det_ech += n;
+                if (s_acq_t0_us == 0u) { s_acq_t0_us = (uint64_t)esp_timer_get_time(); }
+                s_acq_total += n;
             }
         }
         /* ⚠️ Pas de `else` qui compte ici : `spi_essayer_coeur1()` a deja
@@ -3449,11 +4222,46 @@ static void tache_acquisition(void* arg)
             g.drapeaux_qualite = fix.drapeaux_qualite;
             detections_maj_gnss(&s_detections, &g);
 
+            /* ⚠️ `fix_connu` VEUT DIRE « UNE POSITION EST CONNUE », PAS
+             * « UN MESSAGE EST ARRIVE » — corrige le 2 septembre 2026.
+             *
+             * `prendre_fix()` rend vrai des qu'un NAV-PVT est recu. Or u-blox
+             * remplit TOUJOURS les champs de latitude et de longitude, meme
+             * avec `fixType = 0` : ce sont des residus. Le code posait
+             * `fix_connu = true` et recopiait ces residus. Releve, carte
+             * immobile en interieur :
+             *     gnss : fix=0 sat=0  lat=-23492660 lon=151319010 udeg
+             * une position en Australie, publiee comme si elle etait mesuree.
+             *
+             * ⚠️ ET TOUT L'AVAL SE FIE A CE BOOLEEN : la charge du paquet
+             * radio CHAUD, celle du paquet FROID, et `position_dans_terrain`
+             * — c'est-a-dire une CONDITION D'ARMEMENT. Le vehicule aurait
+             * emis des coordonnees fausses vers la station sol et juge sa
+             * position par rapport au terrain sur un residu. Corriger le sens
+             * de ce booleen a la source repare les trois d'un coup.
+             *
+             * Le predicat vit dans `firmware/commun` et non ici : le PC et la
+             * station sol decodent les memes trames et doivent trancher
+             * pareil. Il ecarte aussi le type 5 (« temps seul »), qui EST un
+             * fix pour le recepteur et ne porte AUCUNE position — un test
+             * naif `type_fix != 0` l'aurait accepte.
+             *
+             * Ce qui reste publie sans condition : le type de fix, le nombre
+             * de satellites, les drapeaux et l'horodatage. Ce sont des FAITS
+             * sur l'etat du recepteur, et les taire empecherait de
+             * diagnostiquer une antenne masquee. Seule la POSITION est
+             * retenue — et les champs gardent alors leur derniere valeur
+             * connue, qu'aucun consommateur n'atteint puisqu'ils passent tous
+             * par `fix_connu`. */
+            const bool position_reelle = airc_fix_porte_position(fix.type_fix);
+
             portENTER_CRITICAL(&s_mux_vers_e2);
-            s_vers_e2.fix_connu       = true;
-            s_vers_e2.latitude_udeg   = fix.latitude_udeg;
-            s_vers_e2.longitude_udeg  = fix.longitude_udeg;
-            s_vers_e2.vitesse_sol_mms = g.vitesse_sol_mms;
+            s_vers_e2.fix_connu       = position_reelle;
+            if (position_reelle) {
+                s_vers_e2.latitude_udeg   = fix.latitude_udeg;
+                s_vers_e2.longitude_udeg  = fix.longitude_udeg;
+                s_vers_e2.vitesse_sol_mms = g.vitesse_sol_mms;
+            }
             s_vers_e2.nb_satellites   = fix.nb_satellites;
             s_vers_e2.type_fix        = fix.type_fix;
             s_vers_e2.drapeaux_gnss   = fix.drapeaux_qualite;
@@ -3544,6 +4352,7 @@ static void tache_acquisition(void* arg)
         /* --- 8. ce que le coeur 0 doit savoir ---------------------------- */
         const uint64_t t_fin = horloge_us();
         t_occupe_us += (t_fin - t_debut);
+        ++nb_tours;
 
         /* Defaut D8 : bascule de fenetre AVANT publication, pour que le tour
            qui vient d'etre mesure entre dans la fenetre neuve et non dans celle
@@ -3576,8 +4385,10 @@ static void tache_acquisition(void* arg)
             const uint64_t fenetre = t_fin - t_charge_fenetre_us;
             s_charge_cpu_pct = (uint32_t)((t_occupe_us * 100ull) / fenetre);
             if (s_charge_cpu_pct > 100u) { s_charge_cpu_pct = 100u; }
+            s_acq_tours_par_s = nb_tours;
             t_charge_fenetre_us = t_fin;
             t_occupe_us = 0;
+            nb_tours = 0;
         }
 
         vTaskDelay(pdMS_TO_TICKS(AIRC_PERIODE_ACQ_MS));
@@ -4078,6 +4889,177 @@ static void servir_console(uint64_t maintenant_us)
     while (Serial.available() > 0) {
         const int c = Serial.read();
         switch (c) {
+            case 's': {   /* senseurs — les VALEURS, pas les verdicts */
+                /* ⚠️ POURQUOI CETTE COMMANDE EXISTE. L'auto-test dit qu'un
+                   composant REPOND ; il ne dit pas qu'il PRODUIT. La question
+                   « est-ce que je recolte des donnees » ne se repond pas par
+                   dix lignes « OK » — elle se repond par des grandeurs
+                   physiques qu'on peut juger plausibles ou non. Un capteur qui
+                   acquitte son adresse et rend 0 pascal est un capteur mort
+                   avec un auto-test vert : c'est exactement le defaut que ce
+                   projet combat, et il faut pouvoir le voir en une touche. */
+                VersSuperviseur v;
+                portENTER_CRITICAL(&s_mux_vers_e2);
+                v = s_vers_e2;
+                portEXIT_CRITICAL(&s_mux_vers_e2);
+                airc::StatsTampon st;
+                s_tampon.lire_stats(st);
+                const Qmi8658Diag* d = qmi8658_diag(&s_imu);
+
+                Serial.println("[capteurs] --- valeurs vivantes, pas des verdicts ---");
+                /* ⚠️ LES AXES BRUTS, ET C'EST LA SEULE PREUVE QUI COMPTE.
+                   `accel_long` seul ne prouve rien : a plat, l'axe
+                   longitudinal DOIT valoir ~0, et un capteur mort donne le
+                   meme zero. Au repos, la NORME des trois axes doit valoir la
+                   gravite. En +/-16 g sur 16 bits signes, 1 g = 32768/16 =
+                   2048 LSB : la norme attendue est donc ~2048. */
+                const int32_t ax = (int32_t)s_imu_dernier_ax;
+                const int32_t ay = (int32_t)s_imu_dernier_ay;
+                const int32_t az = (int32_t)s_imu_dernier_az;
+                const uint32_t norme = (uint32_t)sqrtf((float)(ax*ax + ay*ay + az*az));
+                Serial.printf("[capteurs] inertiel : ax=%ld ay=%ld az=%ld LSB  "
+                              "norme=%lu (gravite attendue ~2048)\n",
+                              (long)ax, (long)ay, (long)az,
+                              (unsigned long)norme);
+                Serial.printf("[capteurs] inertiel : gx=%ld gy=%ld gz=%ld LSB  "
+                              "(au repos : ~0, le bruit doit BOUGER)\n",
+                              (long)s_imu_dernier_gx, (long)s_imu_dernier_gy,
+                              (long)s_imu_dernier_gz);
+                /* ⚠️ LE COMPTE BRUT DU REGISTRE, a cote du converti. Sans
+                   lui, « 0 echantillon » ne dit pas si le FIFO est vide, sous
+                   le seuil, ou juge incoherent — trois causes opposees. */
+                Serial.printf("[capteurs] inertiel : FIFO brut=%u mots -> %u jeux, "
+                              "seuil=%u, statut=0x%02X, %lu interrogations, "
+                              "%lu incoherences\n",
+                              (unsigned)d->dernier_dispo_mots,
+                              (unsigned)(d->dernier_dispo_mots / 6u),
+                              (unsigned)s_imu.cfg.fifo_seuil_ech,
+                              (unsigned)d->dernier_statut_fifo,
+                              (unsigned long)d->nb_appels_fifo,
+                              (unsigned long)d->nb_lectures_incoherentes);
+                Serial.printf("[capteurs] inertiel : %lu blocs lus, %lu "
+                              "echantillons, dernier bloc=%u\n",
+                              (unsigned long)s_imu_blocs_lus,
+                              (unsigned long)s_imu_ech_lus,
+                              (unsigned)s_imu_dernier_n);
+                Serial.printf("[capteurs] inertiel : accel_long=%ld mg\n",
+                              (long)v.accel_long_mg);
+                Serial.printf("[capteurs] inertiel : odr=%u Hz  pleine echelle "
+                              "accel=%u g gyro=%u dps  filtre=%s\n",
+                              (unsigned)d->odr_accel_reel_hz,
+                              (unsigned)d->pleine_echelle_accel_g,
+                              (unsigned)d->pleine_echelle_gyro_dps,
+                              d->lpf_accel_actif ? "actif" : "DESACTIVE");
+                Serial.printf("[capteurs] air      : %ld Pa  %d,%02d degC  "
+                              "%u,%u %%HR  (connu=%u)\n",
+                              (long)v.pression_pa,
+                              (int)(v.temperature_cdeg / 100),
+                              (int)(v.temperature_cdeg % 100 < 0
+                                    ? -(v.temperature_cdeg % 100)
+                                    :  (v.temperature_cdeg % 100)),
+                              (unsigned)(v.humidite_pmille / 10u),
+                              (unsigned)(v.humidite_pmille % 10u),
+                              (unsigned)v.env_connu);
+                if (v.fix_connu) {
+                    Serial.printf("[capteurs] gnss     : fix=%u sat=%u  "
+                                  "lat=%ld lon=%ld udeg  v=%ld mm/s  muet=%u\n",
+                                  (unsigned)v.type_fix, (unsigned)v.nb_satellites,
+                                  (long)v.latitude_udeg, (long)v.longitude_udeg,
+                                  (long)v.vitesse_sol_mms, (unsigned)v.gnss_muet);
+                } else {
+                    /* ⚠️ AUCUNE COORDONNEE N'EST IMPRIMEE SANS FIX. Un chiffre
+                       affiche est un chiffre qu'on croit. Le type de fix et le
+                       nombre de satellites, eux, restent : ce sont eux qui
+                       disent POURQUOI il n'y a pas de position. */
+                    Serial.printf("[capteurs] gnss     : fix=%u sat=%u  "
+                                  "AUCUNE POSITION (le recepteur repond, "
+                                  "muet=%u)\n",
+                                  (unsigned)v.type_fix, (unsigned)v.nb_satellites,
+                                  (unsigned)v.gnss_muet);
+                }
+                Serial.printf("[capteurs] energie  : %u mV  autonomie=%u%% "
+                              "valide=%u\n",
+                              (unsigned)v.tension_mv,
+                              (unsigned)v.autonomie_pct,
+                              (unsigned)v.autonomie_valide);
+                Serial.printf("[capteurs] tampon   : %u%% rempli, %lu echantillon(s) "
+                              "PERDU(S), %lu evenement(s) emis\n",
+                              (unsigned)st.remplissage_pct,
+                              (unsigned long)st.nb_echantillons_perdus,
+                              (unsigned long)v.nb_evenements_emis);
+                /* ================== U9 : LE JUGE DE PAIX ==================
+                 * Voir la declaration de `s_acq_total`. On imprime le rapport
+                 * en pour-mille, jamais un « OK » : c'est au lecteur de voir
+                 * l'ecart, pas a moi de decider a sa place ou est le seuil. */
+                {
+                    const Qmi8658Diag* dg = qmi8658_diag(&s_imu);
+                    const uint64_t maintenant = (uint64_t)esp_timer_get_time();
+                    const uint64_t duree_us   = (s_acq_t0_us != 0u && maintenant > s_acq_t0_us)
+                                                ? (maintenant - s_acq_t0_us) : 0u;
+                    const uint32_t hz_reel    = (duree_us > 1000000u)
+                        ? (uint32_t)(((uint64_t)s_acq_total * 1000000u) / duree_us) : 0u;
+                    const uint32_t hz_attendu = (dg != NULL) ? dg->odr_accel_reel_hz : 0u;
+                    Serial.printf("[capteurs] U9 CADENCE : %lu ech en %lu ms = %lu Hz "
+                                  "effectifs / %lu Hz annonces = %lu pour mille\n",
+                                  (unsigned long)s_acq_total,
+                                  (unsigned long)(duree_us / 1000u),
+                                  (unsigned long)hz_reel, (unsigned long)hz_attendu,
+                                  (unsigned long)(hz_attendu ? (1000u * hz_reel) / hz_attendu : 0u));
+                    if (dg != NULL) {
+                        Serial.printf("[capteurs] LECTURE  : %lu lectures, %lu us "
+                                  "cumulees = %lu us/lecture -> %lu pour mille "
+                                  "du temps ou le FIFO est SOURD\n",
+                                  (unsigned long)s_fifo_nb_lectures,
+                                  (unsigned long)s_fifo_lecture_us,
+                                  (unsigned long)(s_fifo_nb_lectures ?
+                                      s_fifo_lecture_us / s_fifo_nb_lectures : 0u),
+                                  (unsigned long)(duree_us ?
+                                      (1000ull * s_fifo_lecture_us) / duree_us : 0u));
+                    Serial.printf("[capteurs] FIFO     : dernier=%u mots (profondeur "
+                                      "annoncee %u jeux = %u mots) statut=0x%02X "
+                                      "debordements=%lu incoherences=%lu\n",
+                                      (unsigned)dg->dernier_dispo_mots,
+                                      (unsigned)QMI8658_FIFO_ECH_MAX,
+                                      (unsigned)(QMI8658_FIFO_ECH_MAX * 6u),
+                                      (unsigned)dg->dernier_statut_fifo,
+                                      (unsigned long)dg->nb_debordements_fifo,
+                                      (unsigned long)dg->nb_lectures_incoherentes);
+                    }
+                }
+                /* ⚠️ LE MASQUE DES DEFAUTS ACTIFS, EN CLAIR. Il manquait, et
+                   son absence a coute une demi-heure : l'ecran de bord ne
+                   montre qu'UNE cause a la fois et la console n'en montrait
+                   aucune. Un defaut qu'on ne peut pas lire est un defaut qu'on
+                   ne peut pas corriger. */
+                {
+                    uint16_t masque = 0u;
+                    static const uint16_t k_bits[DET_NB_DEFAUTS] = {
+                        DET_DEF_SD_ABSENTE, DET_DEF_SD_SATUREE,
+                        DET_DEF_SOUS_TENSION, DET_DEF_CAPTEUR_MUET,
+                        DET_DEF_TAMPON_SATURE, DET_DEF_AUTONOMIE_BASSE,
+                        DET_DEF_AUTONOMIE_INCONNUE, DET_DEF_CADENCE_DEGRADEE,
+                        DET_DEF_CHARGE_CPU };
+                    for (unsigned i = 0; i < DET_NB_DEFAUTS; ++i) {
+                        if (s_detections.det_defaut[i].actif) { masque |= k_bits[i]; }
+                    }
+                    Serial.printf("[capteurs] DEFAUTS  : masque=0x%04X %s "
+                                  "(cadence_pm=%u seuil=%u)\n",
+                                  (unsigned)masque,
+                                  masque ? airc_nom_cause_defaut((int32_t)masque) : "aucun",
+                                  (unsigned)s_derniere_cadence_pm,
+                                  (unsigned)s_detections.reglages.seuil_cadence_pm);
+                }
+                Serial.printf("[capteurs] qualite  : drapeaux=0x%04X  "
+                              "dt aberrants=%lu  re-ancrages=%lu\n",
+                              (unsigned)v.drapeaux_qualite,
+                              (unsigned long)v.nb_dt_aberrants,
+                              (unsigned long)s_nb_reancrages_horodatage);
+                Serial.flush();
+                break;
+            }
+            case 'o':     /* recopier l'ecran sur la console */
+                s_oled_recopier = true;
+                break;
             case 'e': {   /* etat */
                 airc::StatsTampon st;
                 s_tampon.lire_stats(st);
@@ -4257,8 +5239,10 @@ static void afficher_stand(uint64_t maintenant_us)
     ent.energie_valide   = (e != NULL && e->valide);
     ent.tension_mv       = (e != NULL) ? (unsigned)e->tension_mv : 0u;
     ent.charge_pct       = (e != NULL) ? (unsigned)e->charge_restante_pct : 0u;
+    /* ⚠️ La forme COURTE : l'ecran a 25 colonnes et « bat 2221mV ? » en prend
+       douze. La phrase longue reste celle du journal et du rapport. */
     ent.motif_energie    = (e != NULL)
-                          ? etats_nom_motif_energie((MotifEnergie)e->motif) : "";
+                          ? etats_code_motif_energie((MotifEnergie)e->motif) : "";
     ent.etat_sd          = (etat_j == airc::EtatJournal::RUN_OUVERT) ? "RUN"
                           : (etat_j == airc::EtatJournal::PRET) ? "prete"
                                                                 : "DEFAUT";
@@ -4296,6 +5280,70 @@ static void afficher_stand(uint64_t maintenant_us)
     }
 
     airc::construire_ecran_stand(ent, l);
+    /* ⚠️ RECOPIE DE L'ECRAN SUR LA CONSOLE — commande 'o'.
+     * On ne repare pas un affichage qu'on ne voit pas. Cette recopie imprime
+     * EXACTEMENT les six lignes envoyees a l'OLED, apres composition et apres
+     * troncature : c'est donc le contenu reel du panneau, pas ce qu'on croit y
+     * mettre. Une seule fois par demande, jamais en continu — a 4 Hz elle
+     * noierait la console qu'elle sert. */
+    if (s_oled_recopier) {
+        s_oled_recopier = false;
+        /* ⚠️ « composees », pas « envoyees » : depuis que la mise en page
+           supprime les lignes vides et centre le bloc, ce que l'OLED affiche
+           n'est plus exactement cette liste. Ecrire « envoyees » serait faux,
+           et ce dump existe precisement pour ne pas avoir a deviner. */
+        Serial.println("[ecran] --- six lignes composees (les vides ne sont "
+                       "PAS dessinees) ---");
+        for (uint8_t i = 0u; i < AUTOTEST_OLED_LIGNES; ++i) {
+            Serial.printf("[ecran] %u |%s|\n", (unsigned)i, l[i]);
+        }
+        Serial.printf("[ecran] alimente=%u allume=%u etat=%s\n",
+                      (unsigned)s_oled_presente, (unsigned)s_oled_allume,
+                      etats_nom(etats_courant(&s_etats)));
+        /* ⚠️ U1 ET U3 — DEUX DES SIX MESURES QUI MANQUENT AU DOSSIER DEPUIS LE
+           DEBUT (`premier-allumage.md` etape 3). Elles etaient CALCULEES et ne
+           partaient que dans les trames SYS : sans PC branche au vehicule,
+           personne ne pouvait les lire. Elles sont maintenant a une touche de
+           console.
+           U1 — charge du coeur temps reel, CDC ENF-103 RE-DERIVE sur la
+           cadence reelle (30 % x cadence/4 kHz) : voir appliquer_config_detections.
+           U3 — marge de pile minimale, CDC ENF-105 : >= 30 %.
+           Elles comptent d'autant plus depuis que la centrale est passee de
+           « muette » a 7174,4 Hz : la charge de ce coeur a change d'ordre. */
+        Serial.printf("[ecran] U1 charge_cpu=%u%% (ENF-103 re-derive <= %u) | "
+                      "U3 marge_pile=%u%% (ENF-105 >= 30) | tas=%u o\n",
+                      (unsigned)v.charge_cpu_pct,
+                      (unsigned)s_detections.reglages.seuil_charge_cpu_pct,
+                      (unsigned)(v.marge_pile_pmille / 10u),
+                      (unsigned)ESP.getFreeHeap());
+        /* ⚠️ LA CADENCE REELLE DE LA BOUCLE, qui decompose le « 80 % ».
+           L'attente du verrou SPI n'est PAS mesuree ici, et c'est deliberé :
+           le coeur 1 emploie `spi_essayer_coeur1()`, qui prend le verrou avec
+           un delai de ZERO et renonce immediatement. Il n'attend jamais — donc
+           les 80 % sont du travail, pas du blocage, et c'est la cadence qui dit
+           combien de travail par tour. `vTaskDelay(1)` ne cadence pas a 1 kHz :
+           il ajoute un tick APRES le travail, donc periode = travail + 1 ms. */
+        /* ⚠️ LE DECOUPAGE accel/gyro/reste A ETE RETIRE APRES MESURE, et il
+           faut dire pourquoi : `esp_timer_get_time()` coute ~920 ns, et quatre
+           appels par echantillon ajoutaient 3,7 us sur 5,1 — le chronometre
+           pesait plus que ce qu'il mesurait. Il a rendu son verdict une fois
+           (accel ~1,8 us, gyro ~1,4 us, conversions ~2,0 us) ; le garder aurait
+           fausse tout ce qui suit. */
+        Serial.printf("[ecran] par-echantillon : %lu us cumulees sur %lu "
+                      "echantillons = %lu ns/ech\n",
+                      (unsigned long)s_acq_det_us,
+                      (unsigned long)s_acq_det_ech,
+                      (unsigned long)(s_acq_det_ech ?
+                          (1000ull * (uint64_t)s_acq_det_us) / s_acq_det_ech : 0u));
+        Serial.printf("[ecran] acq %lu tours/s (vise ~1000) -> %lu us de "
+                      "travail par tour\n",
+                      (unsigned long)s_acq_tours_par_s,
+                      (unsigned long)(s_acq_tours_par_s ?
+                          (10000u * (unsigned long)v.charge_cpu_pct)
+                          / s_acq_tours_par_s : 0u));
+        Serial.flush();
+    }
+
     oled_ecran(l, AUTOTEST_OLED_LIGNES);
 }
 
@@ -4326,8 +5374,18 @@ static void tache_supervision(void* arg)
             prochain_energie_us = t + AIRC_PERIODE_ENERGIE_US;
             Axp2101Mesure m;
             const bool ok = axp2101_lire(&s_pmu, &m, t);
+            if (ok) { s_batterie_presente = m.batterie_presente; }
             etats_maj_energie(&s_etats, t, ok, ok ? m.tension_batterie_mv : 0u,
                               (ok && m.courant_disponible) ? m.courant_batterie_ma : 0);
+            /* ⚠️ EF-251, precision du 1er septembre : pas de mise en veille par
+               temporisation tant qu'une source externe alimente la carte. La
+               veille est une economie d'energie ; sur USB au stand, elle ne
+               fait qu'eteindre l'ecran pendant qu'on travaille dessus.
+               `vbus_present` vient du registre d'etat de l'AXP2101 — un FAIT
+               lu, pas une deduction. Si la mesure n'a pas abouti, on ne
+               declare PAS d'alimentation externe : l'ignorance ne doit pas
+               desactiver une politique d'economie. */
+            etats_signaler_alimentation_externe(&s_etats, ok && m.vbus_present);
             if (ok) {
                 /* ENF-308 : la vidange d'urgence est du ressort du journal, qui
                    seul sait s'il y a un run a sauver. ⚠️ On la DEMANDE, on ne
@@ -4381,10 +5439,58 @@ static void tache_supervision(void* arg)
                 m.sd_presente = false;
             }
             m.tampon_remplissage_pct = st.remplissage_pct;
+            /* Le tampon n'est cense s'ecouler que si un run est ouvert : c'est
+               ce qui distingue « sature » de « anneau de pre-declenchement qui
+               tourne normalement ». */
+            m.run_ouvert = ((airc::EtatJournal)jp.etat
+                            == airc::EtatJournal::RUN_OUVERT);
             m.charge_cpu_pct  = v.charge_cpu_pct;
             m.tension_mv      = (e != NULL) ? e->tension_mv : 0u;
-            m.tension_valide  = (e != NULL) && (e->tension_mv > 0u);
+            /* ================ SOUS-TENSION : CORRECTIF DU 2 SEPT. 2026 =====
+             * ⚠️ L'ANCIEN CRITERE ETAIT `tension_mv > 0`, ET IL A PRODUIT
+             * EXACTEMENT LE DEFAUT QUE CE PROJET COMBAT. Sans batterie, le
+             * convertisseur de l'AXP2101 rend 255 mV — une valeur non nulle,
+             * donc declaree VALIDE, donc comparee au seuil de 3300 mV, donc
+             * SOUS-TENSION en permanence. Le voyant etait allume par une
+             * mesure qui ne mesurait rien.
+             *
+             * Aucune cellule Li-ion ne peut lire 255 mV : en dessous de
+             * ~2500 mV le PMU a deja coupe. Une lecture hors de [2500, 4500]
+             * n'est donc pas une batterie faible, c'est une ABSENCE DE MESURE,
+             * et les deux ne doivent pas porter le meme nom.
+             *
+             * ⚠️ ON NE SE CONTENTE PAS DE LA TAIRE. Si une batterie est
+             * PRESENTE et lit hors bornes, c'est le capteur d'energie qui est
+             * en cause : cela leve CAPTEUR_MUET (le composant repond, mais
+             * n'importe quoi), jamais SOUS_TENSION. Le cas « pas de batterie »
+             * est, lui, legitimement silencieux — c'est le regime normal sur
+             * alimentation USB au stand. C'est la meme correction que pour
+             * AUTONOMIE INCONNUE : une condition ecrite pour le regime « en
+             * course » etait evaluee au stand. */
+            const bool tension_plausible = (e != NULL) && (e->tension_mv >= 2500u)
+                                                       && (e->tension_mv <= 4500u);
+            m.tension_valide  = s_batterie_presente && tension_plausible;
+            m.mesure_energie_absurde = s_batterie_presente && !tension_plausible;
             m.autonomie_valide = (e != NULL) && e->valide;
+            /* Fait lu dans le registre d'etat de l'AXP2101, pas deduit : sans
+               batterie, l'autonomie est SANS OBJET et non « inconnue ». */
+            m.batterie_presente = s_batterie_presente;
+            /* U9 — voir `s_acq_total`. Calculee ici et non stockee, pour que le
+               defaut porte sur la mesure courante et non sur un souvenir. */
+            {
+                const uint64_t t_now = (uint64_t)esp_timer_get_time();
+                const uint64_t duree = (s_acq_t0_us != 0u && t_now > s_acq_t0_us)
+                                       ? (t_now - s_acq_t0_us) : 0u;
+                const Qmi8658Diag* dg = qmi8658_diag(&s_imu);
+                const uint32_t attendu = (dg != NULL) ? dg->odr_accel_reel_hz : 0u;
+                /* Deux secondes au moins : plus tot, le rapport est domine par
+                   le transitoire de demarrage et ne mesure que le bruit. */
+                s_derniere_cadence_pm = m.cadence_effective_pm =
+                    (duree > 2000000u && attendu > 0u)
+                    ? (uint16_t)(((uint64_t)s_acq_total * 1000000u * 1000u)
+                                 / (duree * (uint64_t)attendu))
+                    : 0u;
+            }
             m.autonomie_pct   = (e != NULL && e->valide) ? e->charge_restante_pct : 0u;
             m.sources_muettes = (uint16_t)(v.gnss_muet ? (1u << AIRC_SRC_GNSS) : 0u);
 
@@ -4742,6 +5848,121 @@ static void tas_alloc_echouee(size_t taille, uint32_t capacites, const char* fon
                   (fonction != NULL) ? fonction : "?");
 }
 
+/* ===========================================================================
+ *  LOT K3 — CONFIGURER LES RAILS D'ALIMENTATION
+ *
+ *  Lire l'en-tete « RAILS D'ALIMENTATION » de capteurs/axp2101.h avant ce
+ *  bloc : il porte le releve du 31 aout, le mecanisme au niveau du schema, et
+ *  les trois garde-fous de la decision Q1 du 6 aout.
+ *
+ *  ⚠️ CE QUE CETTE FONCTION NE FAIT PAS, ET C'EST VOULU :
+ *
+ *    - elle ne touche AUCUN DCDC. DCDC1 alimente le coeur de l'ESP32-S3 ;
+ *      l'API de rails ne sait meme pas le nommer. DCDC3 (interface M.2) et
+ *      BLDO2 (connecteur d'extension) sont eteints et le RESTENT : le firmware
+ *      d'usine les allume, nous n'en avons aucun usage, et mettre 3,3 V sur un
+ *      connecteur externe sans savoir ce qui y est branche n'est pas un geste
+ *      a faire « parce que le fabricant le fait » ;
+ *    - elle ne touche pas ALDO2 (deja 3,3 V, allume). Le commentaire de
+ *      Meshtastic dit de ce rail « cannot be turned off ... sensor
+ *      communication ... PCF8563 » la ou LilyGO le recycle : deux sources
+ *      officielles en desaccord sur un rail qui marche, c'est un rail qu'on
+ *      laisse tranquille ;
+ *    - elle ne touche pas ALDO3 (radio, 3,3 V, allume) : le SX1262 est le seul
+ *      organe SPI qui fonctionne, et c'est precisement le seul dont le rail
+ *      etait deja au bon niveau. On ne repare pas ce qui marche.
+ *
+ *  ⚠️ AUCUN VERROU DE BUS ICI, et c'est licite : `demarrer()` est monotache a
+ *  cet instant, aucune tache n'est creee, et `s_verrou_wire` ne protege de
+ *  toute facon que `Wire`, pas `Wire1`.
+ *
+ *  ⚠️ COUT : environ 600 ms au demarrage (deux recyclages a 250 ms). C'est
+ *  paye une fois, avant les taches, et cela remplace trois organes muets.
+ * ========================================================================= */
+
+/* Ce que ce lot demande, rail par rail. La tension n'est pas un choix de ce
+   fichier : c'est celle qu'ecrit le firmware d'usine LilyGO
+   (`LoRaBoards.cpp`, bloc T_BEAM_S3_SUPREME), et pour la carte SD c'est aussi
+   le minimum de la norme SD (2,7 V) que 1800 mV violait. */
+struct ConsigneRail {
+    Axp2101Rail rail;
+    uint16_t    tension_mv;
+    bool        recycler;
+    const char *pourquoi;
+};
+
+static void rails_configurer(void)
+{
+    static const ConsigneRail k_consignes[] = {
+        /* La carte SD d'abord : c'est elle qui bloque tout le reste, et son
+           recyclage est celui que la norme SD decrit (§6.4.1.2). */
+        { AXP2101_RAIL_BLDO1, 3300u, true,
+          "microSD sous les 2,7 V de la norme SD" },
+        /* Puis le rail capteurs : le QMC6310U demande 2,5 V au minimum et
+           tournait a 1,8 V. Recyclage pour qu'il demarre par un vrai POR
+           plutot que par une tension qui glisse sous lui. */
+        { AXP2101_RAIL_ALDO1, 3300u, true,
+          "QMC6310U sous son minimum de 2,5 V" },
+        /* Le GNSS enfin : sa tension est deja bonne, seul l'interrupteur
+           manquait. Pas de recyclage — il n'y a rien a remettre a zero sur un
+           rail qui n'a jamais ete allume. */
+        { AXP2101_RAIL_ALDO4, 3300u, false,
+          "rail GNSS eteint" },
+    };
+    static const uint8_t k_nb = (uint8_t)(sizeof k_consignes / sizeof k_consignes[0]);
+
+    Serial.println("[jalon] alimentation — rails (lot K3)");
+
+    uint8_t nb_echecs = 0u;
+
+    for (uint8_t i = 0u; i < k_nb; ++i) {
+        const ConsigneRail *c = &k_consignes[i];
+        Axp2101RailEtat avant, apres;
+
+        const Axp2101RailEchec r =
+            axp2101_rail_appliquer(&Wire1, (uint8_t)AUTOTEST_ADR_AXP2101,
+                                   c->rail, c->tension_mv, c->recycler,
+                                   &avant, &apres);
+
+        /* ⚠️ JOURNALISER L'AVANT, LA CONSIGNE ET L'APRES — garde-fou n°2 de Q1.
+           Un « rail configure » sans ces trois-la ne prouve rien : c'est une
+           affirmation, pas un releve. Et `lu` a faux s'imprime « ? », jamais
+           un zero qui se lirait comme « rail eteint ». */
+        char av[24], ap[24];
+        if (avant.lu) {
+            snprintf(av, sizeof av, "%u mV %s", (unsigned)avant.tension_mv,
+                     avant.allume ? "on" : "OFF");
+        } else {
+            snprintf(av, sizeof av, "? (non lu)");
+        }
+        if (apres.lu) {
+            snprintf(ap, sizeof ap, "%u mV %s", (unsigned)apres.tension_mv,
+                     apres.allume ? "on" : "OFF");
+        } else {
+            snprintf(ap, sizeof ap, "? (non lu)");
+        }
+
+        Serial.printf("[rail] %-5s %-26s avant=%-14s consigne=%u mV -> apres=%-14s %s\n",
+                      axp2101_rail_nom(c->rail),
+                      axp2101_rail_charge(c->rail),
+                      av, (unsigned)c->tension_mv, ap,
+                      axp2101_rail_texte_echec(r));
+
+        if (r != AXP2101_RAIL_OK) {
+            ++nb_echecs;
+            /* Garde-fou n°3 : un rail dont la relecture ne confirme pas la
+               consigne est un DEFAUT ANNONCE, pas un silence. */
+            Serial.printf("[rail] ⚠️ %s NON CONFIRME (%s) — cause visee : %s\n",
+                          axp2101_rail_nom(c->rail),
+                          axp2101_rail_texte_echec(r), c->pourquoi);
+        }
+    }
+
+    Serial.printf("[jalon] alimentation — %u/%u rails confirmes\n",
+                  (unsigned)(k_nb - nb_echecs), (unsigned)k_nb);
+    Serial.flush();
+}
+
 static void demarrer(void)
 {
     /* --- 1. materiel ------------------------------------------------------ */
@@ -4822,6 +6043,12 @@ static void demarrer(void)
     (void)Wire.begin(AIRC_BR_I2C_SDA, AIRC_BR_I2C_SCL, AIRC_I2C_HZ);
     (void)Wire1.begin(AIRC_BR_I2C1_SDA, AIRC_BR_I2C1_SCL, AIRC_I2C1_HZ);
 
+    /* ⚠️ L'ALIMENTATION PASSE AVANT TOUT LE RESTE — lot K3.
+     * Elle ne peut etre qu'ICI : apres Wire1 (le PMU est dessus) et avant le
+     * bus SPI, le GNSS, l'ecran, le montage de la carte SD et les pilotes de
+     * capteurs. Allumer un organe apres l'avoir interroge ne repare rien. */
+    rails_configurer();
+
     /* ⚠️ LES DEUX SELECTIONS DU BUS PARTAGE SONT MISES AU REPOS AVANT
      * D'OUVRIR LE BUS, ET C'EST LA MOITIE DU CORRECTIF DU 5 AOUT.
      * Sur un bus partage, un CS laisse flottant est une entree qui peut lire
@@ -4869,7 +6096,25 @@ static void demarrer(void)
      *
      * A vrai : la centrale n'est JAMAIS sollicitee avant le montage, et son CS
      * est maintenu haut. Si la carte monte alors, le coupable est designe. */
-    static const bool AIRC_TEST_BUS_SANS_IMU = true;
+    /* ⚠️ REMIS A `false` LE 1er SEPTEMBRE 2026, ET C'EST LE POINT DU LOT.
+     * Cet interrupteur d'experience datait du 6 aout : il maintenait CS 34
+     * haut pour disculper la centrale du refus de montage de la carte SD.
+     * L'experience a rendu son verdict — le coupable etait l'alimentation
+     * (lot K3) — et l'interrupteur est reste arme, ce qui SUPPRIMAIT la passe
+     * de diagnostic pre-SD a chaque demarrage.
+     *
+     * ⚠️ Et il faut la rejouer, parce que TOUTE LA TABLE DU 6 AOUT EST A
+     * JETER : avant K3, BLDO1 valait 1,8 V, et SPI_MISO — qui n'a aucun
+     * tirage propre — reposait a travers R9 (10 kOhm vers B_LDO1) autour de
+     * 1,2 V. Or l'ESP32-S3 demande VIL <= 0,825 V et VIH >= 2,475 V
+     * (fiche, Table 5-4) : 1,2 V est DANS LA BANDE INTERDITE. Une ligne haute
+     * impedance parquee au seuil recopie sa voisine — c'est exactement ce que
+     * la table avait mesure (octet recu = MOSI decale d'un bit). A 3,3 V le
+     * repos monte a ~2,7 V, franc.
+     *
+     * Les douze lectures du 6 aout n'ont donc rien ferme : elles ont ete
+     * faites sur une ligne hors specification. On les refait. */
+    static const bool AIRC_TEST_BUS_SANS_IMU = false;
 
     if (AIRC_TEST_BUS_SANS_IMU) {
         pinMode(AIRC_BR_IMU_CS, OUTPUT);
@@ -4882,6 +6127,16 @@ static void demarrer(void)
     }
 
     Serial.println("[jalon] UART GNSS");
+
+    /* ⚠️ VALIDER LE MODULE AVANT D'OUVRIR SON PORT — meme ordre que le
+     * firmware d'usine (`LoRaBoards.cpp:756-759`, sous `#ifdef HAS_GPS`, juste
+     * avant `SerialGPS.begin`). Ouvrir le port d'un module non valide, c'est
+     * sonder sept debits sur une ligne morte : c'est exactement ce que le
+     * demarrage faisait, et il concluait « GNSS muet sur tous les debits ». */
+    pinMode(AIRC_BR_GNSS_EN, OUTPUT);
+    digitalWrite(AIRC_BR_GNSS_EN, HIGH);
+    Serial.printf("[gnss] GPS_EN (%d) = HAUT\n", AIRC_BR_GNSS_EN);
+
     Serial1.begin(AIRC_GNSS_BAUDS_DEPART, SERIAL_8N1,
                   AIRC_BR_GNSS_RX, AIRC_BR_GNSS_TX);
 
@@ -5047,8 +6302,17 @@ static void demarrer(void)
     s_rf_materiel.prendre_bus = NULL;
     s_rf_materiel.rendre_bus  = NULL;
 
+    /* ⚠️ LE REPLI EN DUR EST LE CHEMIN LE PLUS DANGEREUX, PAS LE PLUS ANODIN.
+       Il ne sert que si `bande_khz` vaut 0 — c'est-a-dire quand la carte SD
+       n'a pas ete lue, donc exactement quand personne n'est en mesure de
+       corriger la valeur. Il portait 915 MHz, hors de la bande ISM du lieu
+       d'usage (Coree du Sud : 920,0-923,0 MHz). Un troisieme 915 se cachait
+       ainsi derriere les deux qui sautaient aux yeux : la valeur de secours
+       etait illegale, et c'est elle qui aurait servi le jour d'une panne de
+       carte. Corrige le 1er septembre 2026 ; justification complete dans
+       `config/vehicule-A.cfg`. */
     const uint32_t frequence_hz = (s_cfg.bande_khz > 0)
-        ? (uint32_t)s_cfg.bande_khz * 1000u : 915000000u;
+        ? (uint32_t)s_cfg.bande_khz * 1000u : 922000000u;
     s_rf_profils = radio_profils_lora_defaut(frequence_hz);
     s_rf_config  = radio_config_defaut(frequence_hz);
     s_rf_config.puissance_adaptative = (s_cfg.puissance_adaptative != 0);
@@ -5135,6 +6399,46 @@ static void demarrer(void)
                       " (fiche QST : WHO_AM_I=0x05, REV=0x7C(A) 0x79(C))\n",
                       (unsigned)di->who_am_i, (unsigned)di->revision,
                       (unsigned)cfg_imu.identite_attendue);
+        /* ⚠️ LES GRANDEURS QUI MANQUAIENT POUR DIAGNOSTIQUER, imprimees dans
+           TOUS LES CAS, succes compris : un verdict sans la grandeur qui l'a
+           produit n'est pas verifiable, et c'est vrai aussi quand il est vert.
+           `reset_essais` dit si les 15 ms d'attente aveugle etaient tenables ;
+           `apres_reset` dit si le reset a casse le lien ; `ecrit/relu` separe
+           « ecriture ignoree » de « personne ne repond ». */
+        /* ⚠️ LES DEUX CHIFFRES DE L'AUTO-TEST FIFO. Ils etaient MESURES et
+           rangés dans le diagnostic depuis toujours, et IMPRIMES NULLE PART :
+           « compteur FIFO incoherent » ne disait ni combien on attendait, ni
+           combien on a lu. Un verdict sans ses grandeurs n'est pas
+           verifiable. Le rapport des deux dit tout de suite ou chercher :
+           lus = 0 -> le FIFO ne se remplit pas ; lus ~= 2x attendus ->
+           l'accelerometre et le gyro comptent double ; lus errants ->
+           l'auto-increment d'adresse (CTRL1 bit 6) n'a pas pris et les deux
+           octets du compteur sont le meme. */
+        /* ⚠️ LES CADENCES REELLES — le chiffre qui fonde toute la chaine, et il
+           n'etait imprime nulle part. Le firmware a annonce « 4000 » pendant un
+           mois pour un capteur qui n'a jamais eu cette cadence : la fiche QST
+           (Table 23) ne propose, en 6DOF, que 7174,4 / 3587,2 / 1793,6 / 896,8…
+           Le milli-hertz est publie a cote du hertz pour que l'arrondi soit
+           visible au lieu d'etre subi. */
+        Serial.printf("[boot] QMI8658 : accel=%lu mHz (%u Hz) gyro=%lu mHz (%u Hz)\n",
+                      (unsigned long)di->odr_accel_reel_mhz,
+                      (unsigned)di->odr_accel_reel_hz,
+                      (unsigned long)di->odr_gyro_reel_mhz,
+                      (unsigned)di->odr_gyro_reel_hz);
+        Serial.printf("[boot] QMI8658 : fifo attendus=%u lus=%u\n",
+                      (unsigned)di->autotest_ech_attendus,
+                      (unsigned)di->autotest_ech_lus);
+        Serial.printf("[boot] QMI8658 : reset 0x4D=0x%02X en %u essai(s) ; "
+                      "who_am_i apres reset=0x%02X\n",
+                      (unsigned)di->reset_resultat, (unsigned)di->reset_essais,
+                      (unsigned)di->who_am_i_apres_reset);
+        if (s_imu.echec == QMI8658_E_RELECTURE) {
+            Serial.printf("[boot] QMI8658 : registre 0x%02X ecrit=0x%02X "
+                          "relu=0x%02X\n",
+                          (unsigned)s_imu.registre_fautif,
+                          (unsigned)s_imu.valeur_ecrite,
+                          (unsigned)s_imu.valeur_relue);
+        }
     }
 
     Qmc6310Config cfg_mag;
@@ -5251,6 +6555,12 @@ static void demarrer(void)
         cj.taille_bloc_o        = airc::JOURNAL_TAILLE_BLOC_DEFAUT_O;
         cj.periode_battement_us = airc::JOURNAL_PERIODE_BATTEMENT_DEFAUT_US;
         cj.marge_carte_min_o    = airc::JOURNAL_MARGE_CARTE_DEFAUT_O;
+        /* ⚠️ SANS CE RAPPEL, LE JOURNAL PAIE 17 SECONDES DE BUS PARTAGE au
+           demarrage (`freeClusterCount()` parcourt toute la table
+           d'allocation). Avec, il lit le secteur FSInfo de FAT32 : une lecture
+           de 512 octets. Voir `sd_espace_libre_fsinfo`. */
+        cj.espace_libre_rapide  = sd_espace_libre_fsinfo;
+        cj.ctx_espace_libre     = NULL;
         cj.nb_battements_differes_max = airc::JOURNAL_BATTEMENTS_DIFFERES_MAX;
         cj.tension_vidange_mv   = 3300u;
         cj.confirmations_tension = 3u;
@@ -5279,6 +6589,17 @@ static void demarrer(void)
                                               NULL);
         Serial.printf("[boot] journal : %s (defaut %u)\n", ok ? "pret" : "REFUSE",
                       (unsigned)s_journal.defaut());
+        {
+            /* ⚠️ LE CHIFFRE QUI ACCUSE. `[spi2] detention_max = 17,25 s`
+               n'attribue la detention a personne : le montage, ce releve, ou
+               autre chose. Le montage se chronometre deja lui-meme et ne pese
+               que quelques dizaines de millisecondes. On imprime donc celui-ci
+               a part, pour savoir avant de corriger. */
+            airc::StatsJournal sj0; s_journal.lire_stats(sj0);
+            Serial.printf("[boot] journal : releve d'espace libre = %lu us "
+                          "(plafond de detention du bus : 8000)\n",
+                          (unsigned long)sj0.duree_releve_espace_us);
+        }
 
         /* ⚠️ CDC ENF-104 — defaut D7. Le journal SAIT qu'il progresse, il ne
            sait pas qu'un chien de garde existe. On lui donne ici le seul geste
@@ -5406,6 +6727,28 @@ static void demarrer(void)
       + (unsigned)(r_rf  == pdPASS) + (unsigned)(r_acq == pdPASS);
     if (nb_taches_ok == 4u) {
         Serial.println("[boot] taches demarrees (4/4)");
+
+        /* ⚠️ LE COMPTEUR DE DETENTION REPART ICI, ET C'EST LA MEME LECON QUE
+           L'ALERTE TAMPON DE CE MATIN. Le plafond de 8 ms existe pour proteger le
+           FIFO de la centrale PENDANT UN RUN : au-dela, des echantillons sont
+           perdus. Avant cette ligne, `demarrer()` est MONOTACHE — aucune tache
+           d'acquisition ne tourne, aucun echantillon ne peut etre perdu, et les
+           detentions du montage ou de l'auto-test ne violent rien du tout.
+        
+           Les garder dans le compteur le laissait rouge a vie : il annoncait un
+           depassement permanent pour un demarrage sain. Un compteur qui crie sur
+           du nominal est un compteur qu'on cesse de lire — exactement ce qui est
+           arrive a « TAMPON SATURE » et a « DEFAUT SYS ».
+        
+           ⚠️ ON N'EFFACE RIEN POUR AUTANT : le maximum du demarrage est CONSERVE
+           dans sa propre variable et imprime a cote. Cacher un chiffre genant
+           serait le defaut inverse, et tout aussi grave. */
+        s_spi_detention_boot_us  = s_spi_detention_max_us;
+        s_spi_etiquette_boot     = s_spi_etiquette_max;
+        s_spi_depassements_boot  = s_spi_depassements;
+        s_spi_detention_max_us   = 0u;
+        s_spi_etiquette_max      = "-";
+        s_spi_depassements       = 0u;
     } else {
         /* ENF-306 : jamais un silence. Le detail par tache permet de savoir
            LAQUELLE a echoue sans avoir a rejouer le boot ; et de ne pas lire

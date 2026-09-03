@@ -12,10 +12,11 @@ erreur.
 | Fichier | État | Rôle |
 |---|---|---|
 | `airc_trames.h/.c` | ✅ | protocole, sérialisation, analyseur en flux |
+| `trame_lien.h/.c` | ✅ | charge de la trame LIEN (0x30) — la seule que le véhicule n'écrit pas : elle vient de la **station sol** (RSSI, SNR, pertes). Déplacée ici le 2 septembre 2026 ; tant qu'elle vivait dans `firmware/sol/src/`, le PC ne pouvait pas la lire et publiait `rssi_dbm = None` |
 | `airc_crc.h/.c` | ✅ | CRC16 trames, CRC32 configuration |
 | `airc_plausibilite.h/.c` | ✅ | bornes physiques, valeur figée, drapeaux de qualité |
 | `airc_registre.h/.c` | ✅ | descripteurs de sources — CDC EX-03 |
-| `tests/test_commun.c` | ✅ | 105 tests, 0 échec, sous ASan + UBSan |
+| `tests/test_commun.c` | ✅ | 228 tests, 0 échec, sous ASan + UBSan |
 | `tests/fuzz_analyseur.c` | ✅ | cible de fuzzing — CDC ENF-304 |
 | `airc_estimateur.c` | ⏳ J3 | ⚠️ EKF causal **en C** — CDC EX-16 |
 
@@ -23,7 +24,7 @@ erreur.
 
 ```bash
 cd tests
-make test        # 105 tests, quelques millisecondes
+make test        # 228 tests, quelques millisecondes
 make fuzz        # 10^6 entrées aléatoires
 make fuzz-long   # 10^8 entrées sur 10 graines — CDC ENF-304
 ```

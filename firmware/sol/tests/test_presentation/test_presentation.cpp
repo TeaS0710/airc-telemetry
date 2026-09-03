@@ -335,17 +335,25 @@ int main()
                     "pire cas RSSI/SNR bornes : chaine exacte, aucune troncature");
     }
     {
-        /* Ligne evenement (ligne[0]/[1]) : nom le plus long ("DEFAUT SYS",
-           10 caracteres) + gravite bornee a un chiffre. */
+        /* Ligne evenement (ligne[0]/[1]) : nom le plus long + gravite bornee.
+           ⚠️ MIS A JOUR LE 1er SEPTEMBRE 2026. Un DEFAUT_SYS affiche desormais
+           SA CAUSE et non le libelle generique : « DEFAUT SYS » couvrait huit
+           causes differentes et n'en designait aucune. L'invariant que ce banc
+           protege — la case GRANDE fait 12 colonnes — est INCHANGE : les noms
+           de cause les plus longs ("SD ABSENTE", "SOUS-TENS.", "CAPT. MUET",
+           "TAMPON SAT", "MODE PERDU") font eux aussi 10 caracteres, donc
+           « ! » + espace + 10 = 12. C'est le libelle qui change, pas la
+           contrainte de place. */
         AircInstantane e = instantane_vierge();
-        e.evt_connu   = true;
-        e.evt_type    = (uint8_t)AIRC_EVT_DEFAUT_SYS;
-        e.evt_gravite = 255;   /* hors 0-3 protocolaire : doit etre borne, pas debordant */
-        e.t_evt_us    = 0;
+        e.evt_connu    = true;
+        e.evt_type     = (uint8_t)AIRC_EVT_DEFAUT_SYS;
+        e.evt_valeur_a = (int32_t)AIRC_DEF_SD_ABSENTE;   /* nom le plus long */
+        e.evt_gravite  = 255;  /* hors 0-3 protocolaire : borne, pas debordant */
+        e.t_evt_us     = 0;
         AircEcranTexte s;
         airc_presentation_composer(&e, 0, &s);
-        verifier_str(s.ligne[0], "! DEFAUT SYS",
-                    "pire cas evenement : nom le plus long, exact, 12 caracteres");
+        verifier_str(s.ligne[0], "! SD ABSENTE",
+                    "pire cas evenement : cause la plus longue, exacte, 12 caracteres");
         verifier_egal_i((long)std::strlen(s.ligne[0]), 12,
                         "pire cas evenement : <= 12 colonnes de la case GRANDE");
         verifier(s.ligne[1][0] == 'G', "gravite hors-protocole bornee, jamais un octet brut affiche");

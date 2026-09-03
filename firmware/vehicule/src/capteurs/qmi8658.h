@@ -207,7 +207,15 @@ typedef enum {
        `autotest.cpp` rend deja AUTOTEST_E_ABSENT dans ce cas ; les deux modules
        nomment desormais la meme mesure de la meme facon.
        Ce code est BLOQUANT comme les autres : il ne relache rien. */
-    QMI8658_E_AUCUN_REGISTRE
+    QMI8658_E_AUCUN_REGISTRE,
+
+    /* ⚠️ Le reset logiciel n'a pas ete CONFIRME. Fiche QMI8658A Rev D §7.4 :
+       « The register 0x4D will equals to 0x80 if there is a successful reset »
+       et « It takes maximum 15ms ». Le pilote attendait 15 ms — le MAXIMUM de
+       la fiche, sans une once de marge — et n'a JAMAIS relu 0x4D. Un reset
+       inacheve rendait donc l'ecriture de configuration suivante muette, et
+       l'echec sortait sous le nom d'un autre defaut (RELECTURE). */
+    QMI8658_E_RESET
 } Qmi8658Echec;
 
 const char *qmi8658_texte_echec(Qmi8658Echec code);
@@ -303,10 +311,28 @@ void qmi8658_config_defaut(Qmi8658Config *c);
  * ------------------------------------------------------------------------- */
 typedef struct {
     /* --- identite relue */
+    /* Dernier compte brut du FIFO, EN MOTS, tel que le registre le rend.
+       Publie parce que sa confusion avec un compte d'echantillons a coute la
+       production entiere de la centrale : la grandeur brute doit rester
+       visible a cote de la grandeur convertie. */
+    uint16_t dernier_dispo_mots;
+    uint8_t  dernier_statut_fifo;   /* FIFO_STATUS brut (0x16)              */
+    uint32_t nb_appels_fifo;        /* combien de fois on a interroge        */
     uint8_t  who_am_i;
+    /* Reset : ce que 0x4D a rendu, et en combien de lectures. `reset_essais`
+       est la grandeur qui dit si 15 ms etaient tenables ou non — elle ne
+       pouvait pas exister tant que l'attente etait aveugle. */
+    uint8_t  reset_resultat;
+    uint8_t  reset_essais;
+    uint8_t  who_am_i_apres_reset;
     uint8_t  revision;
 
     /* --- ce qui a REELLEMENT ete programme */
+    /* Cadences REELLES en milli-hertz — la valeur exacte de la fiche, sans
+       arrondi. Les champs `_hz` voisins en sont l'arrondi au plus proche, et
+       ils existent parce que la chaine aval porte des uint16_t en hertz. */
+    uint32_t odr_accel_reel_mhz;
+    uint32_t odr_gyro_reel_mhz;
     uint16_t odr_accel_reel_hz;
     uint16_t odr_gyro_reel_hz;
     uint8_t  pleine_echelle_accel_g;
@@ -392,6 +418,12 @@ typedef struct {
     bool          initialise;
     Qmi8658Echec  echec;
     uint8_t       registre_fautif;   /* renseigne sur QMI8658_E_RELECTURE      */
+    /* ⚠️ CE QUI MANQUAIT POUR DIAGNOSTIQUER. « relecture registre fausse » sans
+       les deux octets ne dit pas si l'ecriture a ete IGNOREE (on relit le
+       defaut du registre), si PERSONNE ne repond (0x00) ou si l'adressage est
+       faux (autre chose). Trois causes opposees sous un seul message. */
+    uint8_t       valeur_ecrite;
+    uint8_t       valeur_relue;
 
     /* codes registres effectivement ecrits, journalisables tels quels */
     uint8_t       ctrl2_ecrit;

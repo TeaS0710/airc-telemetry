@@ -1,21 +1,68 @@
 /* ===========================================================================
- *  AI_RC — trame LIEN : serialisation
+ *  AI_RC — trame LIEN : serialisation et deserialisation
  *
  *  Ecriture octet par octet, petit-boutiste, sans `memcpy` de structure :
  *  la disposition sur le fil ne doit rien devoir au bourrage du compilateur
  *  ni au boutisme de la cible. C'est la meme discipline que
- *  `commun/airc_trames.c`, et pour la meme raison : ce format est lu par un
- *  PC x86 et pourrait l'etre demain par autre chose.
+ *  `airc_trames.c`, et pour la meme raison : ce format est ecrit par un
+ *  ESP32-S3 et relu par un PC x86 — aujourd'hui par le meme code, ce qui est
+ *  precisement le point (voir l'en-tete de trame_lien.h).
  *  ========================================================================= */
 
 #include "trame_lien.h"
+
+/* Pour AIRC_ASSERT_COMPILATION et AIRC_CHARGE_MAX. `airc_trames.h` inclut
+   lui-meme `trame_lien.h` : l'ordre des deux inclusions est donc sans
+   importance, les gardes d'inclusion s'en chargent. */
+#include "airc_trames.h"
+
+/* ---------------------------------------------------------------------------
+ *  ⚠️ CES DEUX ASSERTIONS NE SONT PAS DECORATIVES — ET L'ANCIEN FICHIER LES
+ *     ANNONCAIT SANS LES ECRIRE.
+ *
+ *  `firmware/sol/src/trame_lien.h` affirmait « la taille est verifiee par
+ *  assertion de compilation ». Il n'y en avait aucune : le seul controle etait
+ *  le `return (i == AIRC_LIEN_TAILLE_CHARGE) ? i : 0u` a la FIN de la
+ *  serialisation. Or l'appelant en service (`principal.cpp`) fournit un tampon
+ *  de exactement AIRC_LIEN_TAILLE_CHARGE octets : si la disposition ecrite
+ *  ci-dessous et la constante divergeaient d'un champ, les octets seraient
+ *  DEJA ECRITS HORS DU TAMPON quand ce controle rendrait 0. Un debordement de
+ *  pile a bord de la station, decouvert au mieux par un plantage.
+ *
+ *  La somme ci-dessous est la disposition documentee dans trame_lien.h, terme
+ *  a terme. Elle est ce qui autorise les primitives d'ecriture a ne PAS
+ *  verifier leurs bornes champ par champ : la borne est prouvee ici, une fois,
+ *  a la compilation, et les fonctions publiques verifient la taille du tampon
+ *  une fois, a l'entree.
+ * ------------------------------------------------------------------------- */
+AIRC_ASSERT_COMPILATION(
+    /* version + drapeaux + mode + nb_relayees */
+    (1u + 1u + 1u + 1u
+     /* t_reception_us + d_traitement_us */
+     + 8u + 4u
+     /* rssi + snr + erreur_frequence */
+     + 2u + 2u + 4u
+     /* longueur_paquet + sequence_reference + pertes_paquet + silence_ms */
+     + 2u + 2u + 2u + 4u
+     /* 18 cumuls sur 32 bits */
+     + 18u * 4u) == AIRC_LIEN_TAILLE_CHARGE,
+    lien_disposition_somme_a_la_taille_annoncee);
+
+/* Une charge qui ne tient pas dans une trame ne serait jamais emise : le champ
+   LONGUEUR de l'entete est un uint8_t. Mieux vaut ne pas compiler que decouvrir
+   sur le terrain que la station ne publie aucune trame LIEN. */
+AIRC_ASSERT_COMPILATION(AIRC_LIEN_TAILLE_CHARGE <= AIRC_CHARGE_MAX,
+                        lien_tient_dans_une_charge);
 
 /* ---------------------------------------------------------------------------
  *  Ecriture / lecture primitives
  *
  *  Aucun controle de borne ici : les deux fonctions publiques verifient la
- *  taille UNE fois, en entree, et la disposition est figee par l'assertion de
- *  compilation ci-dessous. C'est la meme construction que dans commun/.
+ *  taille UNE fois, en entree, et la disposition est figee par les assertions
+ *  de compilation ci-dessus. C'est la meme construction que dans airc_trames.c,
+ *  ou le curseur borne joue ce role pour des charges de taille VARIABLE ; ici
+ *  la taille est fixe et connue a la compilation, donc prouvee plutot que
+ *  testee.
  * ------------------------------------------------------------------------- */
 
 static size_t ecr_u8(uint8_t *p, size_t i, uint8_t v)
@@ -122,8 +169,9 @@ size_t airc_lien_serialiser(const AircLienEtat *etat,
     i = ecr_u32(charge, i, etat->cumul_pont_erreurs_encodage);
 
     /* Si cette egalite tombait en defaut, la disposition documentee dans
-       trame_lien.h et le code auraient diverge — exactement le defaut que ce
-       fichier existe pour empecher. */
+       trame_lien.h et le code auraient diverge — ce que l'assertion de
+       compilation en tete de fichier rend impossible. Le controle reste : il
+       ne coute rien et il documente l'invariant a l'endroit ou il est atteint. */
     return (i == (size_t)AIRC_LIEN_TAILLE_CHARGE) ? i : 0u;
 }
 

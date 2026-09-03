@@ -1,8 +1,8 @@
 # `corpus/` — les logs de référence
 
 > **Versionné dans git, volontairement.** Le `.gitignore` exclut `*.bin` partout
-> sauf ici — motif `!sim/corpus/*.bin`, vérifiable par
-> `git check-ignore -v sim/corpus/nominal-speedrun.bin`.
+> sauf ici — motif `!software/sim/corpus/**/*.bin`, vérifiable par
+> `git check-ignore -v software/sim/corpus/nominal-speedrun.bin`.
 
 ## À quoi il sert
 

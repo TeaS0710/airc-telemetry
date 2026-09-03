@@ -8,7 +8,7 @@
 CC      ?= gcc
 CLANG   ?= clang
 SRC     := ../airc_trames.c ../airc_crc.c ../airc_plausibilite.c \
-           ../airc_registre.c ../airc_estimateur.c
+           ../airc_registre.c ../airc_estimateur.c ../trame_lien.c
 LDLIBS  := -lm
 
 # Discipline de compilation — cf. stack.md §4
@@ -27,8 +27,18 @@ all: test
 test: test_commun
 	@./test_commun
 
-test_commun: test_commun.c $(SRC)
-	$(CC) $(CFLAGS) $(SAN) -o $@ $^ $(LDLIBS)
+# ⚠️ `$(ENTETES)` EST DANS LES PREREQUIS, ET CE N'EST PAS COSMETIQUE.
+# Sans lui, modifier un .h ne reconstruit RIEN : `make test` reexecute
+# l'ancien binaire et affiche « 0 echecs » pour du code qui n'a jamais ete
+# compile. Constate le 2 septembre 2026 en verifiant qu'une assertion de
+# compilation echouait bien — elle echouait, mais make ne recompilait pas.
+# Un banc qui valide une version perimee est pire qu'un banc absent.
+# Les recettes nomment desormais leurs sources au lieu d'employer `$^`, qui
+# passerait aussi les en-tetes au compilateur.
+ENTETES := $(wildcard ../*.h)
+
+test_commun: test_commun.c $(SRC) $(ENTETES)
+	$(CC) $(CFLAGS) $(SAN) -o $@ test_commun.c $(SRC) $(LDLIBS)
 
 # Fuzzing autonome — sans clang ni libFuzzer
 fuzz: fuzz_autonome
@@ -42,14 +52,14 @@ fuzz-long: fuzz_autonome
 	done
 	@echo "OK — 10^8 entrees, aucun plantage"
 
-fuzz_autonome: fuzz_analyseur.c $(SRC)
-	$(CC) $(CFLAGS) $(SAN) -o $@ $^ $(LDLIBS)
+fuzz_autonome: fuzz_analyseur.c $(SRC) $(ENTETES)
+	$(CC) $(CFLAGS) $(SAN) -o $@ fuzz_analyseur.c $(SRC) $(LDLIBS)
 
 # Fuzzing guide par couverture, si clang est disponible
-fuzz_libfuzzer: fuzz_analyseur.c $(SRC)
+fuzz_libfuzzer: fuzz_analyseur.c $(SRC) $(ENTETES)
 	$(CLANG) -std=c99 -O2 -g -DAIRC_LIBFUZZER \
 	    -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
-	    -o $@ $^ $(LDLIBS)
+	    -o $@ fuzz_analyseur.c $(SRC) $(LDLIBS)
 
 clean:
 	rm -f test_commun fuzz_autonome fuzz_libfuzzer *.o

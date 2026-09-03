@@ -29,6 +29,13 @@
 #define REG_CTRL7         0x08u   /* activation des capteurs                   */
 #define REG_CTRL8         0x09u   /* detection de mouvement (toutes eteintes)  */
 #define REG_CTRL9         0x0Au   /* commandes hote                            */
+/* ⚠️ STATUSINT — le registre qui manquait pour dialoguer avec CTRL9.
+   Fiche QMI8658A Rev D : bit 7 « CmdDone », leve par le composant quand la
+   commande ecrite dans CTRL9 a ete EXECUTEE. */
+#define REG_STATUSINT     0x2Du
+#define STATUSINT_CMD_DONE 0x80u
+#define CMD_ACK           0x00u   /* CTRL_CMD_ACK */
+
 #define REG_FIFO_WTM      0x13u
 #define REG_FIFO_CTRL     0x14u
 #define REG_FIFO_CNT      0x15u
@@ -42,6 +49,12 @@
 #define CMD_REQ_FIFO      0x05u
 
 #define RESET_MOTIF       0xB0u   /* valeur de reset logiciel, fiche §RESET    */
+/* Fiche QMI8658A Rev D §5.9 (Table 28) et §7.4 : apres un reset REUSSI, le
+   registre 0x4D vaut 0x80. La fiche precise qu'il « could be overwritten after
+   later operations » : on ne fait donc RIEN d'autre entre le reset et sa
+   lecture. */
+#define REG_RST_RESULT    0x4Du
+#define RST_RESULT_VAL    0x80u
 
 /* FIFO_STATUS */
 #define FIFO_ST_CNT_MSB   0x03u
@@ -71,8 +84,54 @@
  * pilote les REFUSE (voir odr_vers_code) — le format journalise une cadence
  * entiere, et publier « 62 » pour 62,5 Hz serait une valeur fausse presentee
  * comme juste. Elles sont de toute facon sous EF-102. */
-static const uint16_t k_odr_hz[] = { 8000u, 4000u, 2000u, 1000u, 500u, 250u, 125u };
-#define K_ODR_NB (sizeof k_odr_hz / sizeof k_odr_hz[0])
+/* ⚠️⚠️ CE TABLEAU ETAIT UNE INVENTION — corrige le 1er septembre 2026, fiche
+ * en main.
+ *
+ * Il valait { 8000, 4000, 2000, 1000, 500, 250, 125 }. Ce n'est AUCUNE des
+ * deux colonnes de la fiche. La Table 23 (CTRL2, aODR<3:0>) donne DEUX
+ * colonnes, et le choix depend du mode :
+ *
+ *   code   « Accel only »      « 6DOF »
+ *   0000       N/A              7174,4 Hz
+ *   0001       N/A              3587,2 Hz
+ *   0010       N/A              1793,6 Hz
+ *   0011      1000              896,8 Hz
+ *   0100       500              448,4 Hz
+ *   0101       250              224,2 Hz
+ *   0110       125              112,1 Hz
+ *   0111       62,5              56,05 Hz
+ *   1000      31,25             28,025 Hz
+ *
+ * L'ancien tableau prenait trois puissances de deux inventees pour les codes
+ * 0 a 2, puis recopiait la colonne « Accel only » pour la suite. Or ce pilote
+ * tourne en 6DOF (CTRL7_VALEUR = 0x03, accelerometre ET gyroscope) : c'est la
+ * SECONDE colonne qui s'applique.
+ *
+ * ⚠️ CE QUE CELA COUTAIT : demander 4 kHz tombait sur le code 0001, annonce
+ * « 4000 » — pour un capteur reellement cadence a 3587,2 Hz. Une valeur fausse
+ * presentee comme juste, dans le champ qui fonde toute la chaine
+ * d'acquisition, ET sous le plancher de 4 kHz d'EF-101. Personne ne l'aurait
+ * vu dans un log : le chiffre etait rond.
+ *
+ * ⚠️ UNITE : le milli-hertz, et ce n'est pas du zele. Les cadences reelles ne
+ * sont pas entieres (7174,4 · 3587,2 · 896,8 …). Le commentaire d'origine
+ * refusait deja de publier « 62 » pour 62,5 Hz, au motif exact qu'une cadence
+ * arrondie est une valeur fausse presentee comme juste. La meme regle
+ * interdit de publier « 7174 » pour 7174,4. On garde donc la precision a la
+ * source, et on n'arrondit qu'au seul endroit ou un champ 16 bits l'impose —
+ * en le disant. */
+static const uint32_t k_odr_mhz[] = {
+    7174400u,   /* code 0000 */
+    3587200u,   /* code 0001 */
+    1793600u,   /* code 0010 */
+     896800u,   /* code 0011 */
+     448400u,   /* code 0100 */
+     224200u,   /* code 0101 */
+     112100u,   /* code 0110 */
+      56050u,   /* code 0111 */
+      28025u    /* code 1000 */
+};
+#define K_ODR_NB (sizeof k_odr_mhz / sizeof k_odr_mhz[0])
 
 /* Pleines echelles accelerometre, en g. */
 static const uint8_t k_accel_fs_g[] = { 2u, 4u, 8u, 16u };
@@ -99,7 +158,65 @@ static inline SPISettings reglages_spi(const Qmi8658 *e)
     /* Mode 0 : le QMI8658 accepte les modes 0 et 3. Le mode 0 est celui du
        SX1262 et de la carte SD, qui partagent ce bus — un seul mode sur le bus
        supprime une source d'erreur a la reconfiguration. */
-    return SPISettings(e->cfg.frequence_spi_hz, MSBFIRST, SPI_MODE0);
+    /* ⚠️ MSBFIRST — ET J'AI EU TORT LE 1er SEPTEMBRE AU MATIN.
+     *
+     * J'ai ecrit ici, en grand, que ce composant repondait en LSB d'abord et
+     * que c'etait « la cle du defaut A02 ». C'ETAIT FAUX, et le releve de
+     * 16 h 03 le montre sans appel — meme carte, meme binaire, huit
+     * combinaisons imprimees d'affilee :
+     *     MSB MODE0  r00=0x05  r01=0x7C     <- les valeurs de la fiche
+     *     LSB MODE0  r00=0x05  r01=0x7C     <- LES MEMES
+     * Les deux ordres rendent le meme octet. L'ordre des bits ne discrimine
+     * RIEN sur ce bus, et il n'a donc jamais rien explique.
+     *
+     * D'ou venait l'erreur : le releve de 15 h 24, sur lequel j'ai conclu,
+     * donnait MSB=0x3E et LSB=0x05. La difference etait REELLE a cet
+     * instant-la — mais elle ne venait pas de l'ordre des bits, elle venait de
+     * l'ETAT DANS LEQUEL LE COMPOSANT SE TROUVAIT, qui depend de ce que les
+     * passes de diagnostic precedentes lui avaient envoye (⚠️ voir la reserve
+     * en fin de commentaire). J'ai pris une correlation d'un seul releve pour
+     * une cause. C'est exactement la faute que ce dossier a deja commise le
+     * 6 aout avec « 0x3E == 0x7C >> 1 », et je l'ai refaite.
+     *
+     * La valeur retenue est donc celle de la FICHE, pas celle d'un releve :
+     * QMI8658A Rev D §14.2.1, verbatim « Data is delivered MSB first ». C'est
+     * aussi ce qu'emploie SensorLib (lewisxhe), la bibliotheque ecrite par
+     * l'auteur des cartes LilyGO, sur ce composant et cette carte.
+     *
+     * MODE0 : la fiche annonce l'auto-detection de la polarite (0 et 3), et
+     * MODE0 est le mode du reste du bus partage.
+     *
+     * ⚠️ CE QUI RESTE INEXPLIQUE, et qu'il ne faut pas enterrer : la carte a
+     * change de comportement entre deux captures a BINAIRE IDENTIQUE (15 h 26
+     * rend 0x3E, 15 h 28 rend 0x05). Tant que cela n'est pas compris, toute
+     * reussite ici peut etre transitoire. La mesure qui trancherait est une
+     * coupure d'alimentation complete suivie d'une lecture de la passe
+     * « pre-sd ». */
+    /*
+ * ⚠️ CONTRADICTION NON RESOLUE, ET ELLE RESTE ECRITE ICI.
+ * La fiche QMI8658A (Rev D §14.2.1) dit « Data is delivered MSB first », et
+ * SensorLib — la bibliotheque de l'auteur des cartes LilyGO — emploie
+ * MSBFIRST sur ce composant. LA MESURE DIT AUTRE CHOSE, et elle le dit
+ * beaucoup :
+ *
+ *   capture 15 h 24   MSB -> 0x3E        LSB -> 0x05 / 0x7C
+ *   capture 16 h 03   MSB -> 0x05        LSB -> 0x05 / 0x7C
+ *   capture 17 h xx   MSB -> 0x3E        LSB -> 0x05 / 0x7C   (32 lectures,
+ *                     quatre passes, parfaitement coherentes)
+ *
+ * LSBFIRST n'est faux dans AUCUNE capture. MSBFIRST est faux dans deux sur
+ * trois. Le choix se fait donc sur ce qui est mesure, pas sur ce qui est
+ * suppose — mais SANS pretendre expliquer pourquoi, parce que personne ne le
+ * peut aujourd'hui.
+ *
+ * ⚠️ Et la capture de 16 h 03 n'est pas un bruit qu'on ecarte : elle prouve
+ * que la reponse de ce composant DEPEND DE SON ETAT, pas seulement des
+ * reglages du bus. Tant que cet etat n'est pas identifie, toute reussite ici
+ * peut etre transitoire, et ce commentaire doit rester. La mesure qui
+ * trancherait : coupure d'alimentation complete (USB + batterie, 30 s) puis
+ * relecture de la passe « pre-sd » a froid, plusieurs fois d'affilee.
+ */
+    return SPISettings(e->cfg.frequence_spi_hz, LSBFIRST, SPI_MODE0);
 }
 
 static void ecrire_registre(Qmi8658 *e, uint8_t reg, uint8_t valeur)
@@ -124,6 +241,39 @@ static void lire_registres(Qmi8658 *e, uint8_t reg, uint8_t *dest, size_t nb)
     e->cfg.spi->endTransaction();
 }
 
+/* ⚠️ LECTURE EN RAFALE — TRANSFERT GROUPE, ET C'EST LA CORRECTION D'ENF-103.
+ *
+ * `lire_registres` transfere OCTET PAR OCTET, et sur Arduino-ESP32 chaque
+ * `SPI.transfer(uint8_t)` est UNE TRANSACTION MATERIELLE COMPLETE
+ * (`esp32-hal-spi.c`, `spiTransferByteNL` : `usr_mosi_dbitlen = 7`, puis
+ * attente de fin). L'horloge s'arrete entre chaque octet, et le processeur
+ * attend a chaque fois. C'est sans importance pour lire un registre ; c'est
+ * ruineux pour vider un FIFO.
+ *
+ * ⚠️ MESURE QUI L'A DESIGNE : une fois la centrale enfin vivante a 7174,4 Hz,
+ * la charge du coeur temps reel est montee a 80 %, contre les 30 % qu'exige
+ * CDC ENF-103. Le defaut ne pouvait pas se voir avant : le composant etait
+ * muet, la tache d'acquisition ne lisait rien.
+ *
+ * `transferBytes` fait le meme echange en UNE transaction, le materiel
+ * enchainant les octets sans repasser par le processeur. L'ordre des bits et
+ * le mode restent ceux de `beginTransaction` — c'est le meme peripherique,
+ * configure une seule fois.
+ *
+ * Reserve honnete : cette fonction n'est employee QUE pour le FIFO. Les
+ * lectures de registre restent sur le chemin octet par octet, qui est celui
+ * mesure comme bon sur ce composant ; on ne change pas deux choses a la fois. */
+static void lire_rafale(Qmi8658 *e, uint8_t reg, uint8_t *dest, size_t nb)
+{
+    if (nb == 0u) { return; }
+    e->cfg.spi->beginTransaction(reglages_spi(e));
+    digitalWrite(e->cfg.broche_cs, LOW);
+    e->cfg.spi->transfer((uint8_t)(reg | 0x80u));   /* bit 7 a 1 = lecture */
+    e->cfg.spi->transferBytes(NULL, dest, (uint32_t)nb);
+    digitalWrite(e->cfg.broche_cs, HIGH);
+    e->cfg.spi->endTransaction();
+}
+
 static uint8_t lire_registre(Qmi8658 *e, uint8_t reg)
 {
     uint8_t v = 0u;
@@ -134,6 +284,110 @@ static uint8_t lire_registre(Qmi8658 *e, uint8_t reg)
 /* Ecrit puis RELIT. Rend false si la relecture differe : c'est ce controle qui
  * transforme une erreur de cartographie de registres en echec d'init visible,
  * plutot qu'en donnee fausse silencieuse. */
+/* ⚠️ LE RESET EST VERIFIE, PLUS ATTENDU — 1er septembre 2026.
+ *
+ * Le pilote faisait : ecrire 0xB0 en 0x60, `delay(15)`, puis configurer.
+ * 15 ms EST LE MAXIMUM ANNONCE PAR LA FICHE (Rev D §7.4, « It takes maximum
+ * 15ms »), donc une attente sans une once de marge — et surtout JAMAIS
+ * VERIFIEE. Un reset inacheve rendait l'ecriture de configuration suivante
+ * muette, et l'echec ressortait sous le nom d'un AUTRE defaut : « relecture
+ * registre fausse ». Une attente aveugle ne rate pas bruyamment, elle rate en
+ * accusant quelqu'un d'autre.
+ *
+ * La fiche donne le controle, il suffisait de le lire : « The register 0x4D
+ * will equals to 0x80 if there is a successful reset » (§7.4). On scrute donc
+ * 0x4D, et on ne fait RIEN d'autre entre-temps — la meme section previent que
+ * 0x4D « could be overwritten after later operations ».
+ *
+ * 60 ms de plafond = quatre fois le maximum de la fiche. Depasser cela n'est
+ * plus de la patience, c'est un defaut a annoncer. Et `reset_essais` est
+ * publie : c'est la grandeur qui dira si 15 ms etaient tenables ou non, et
+ * elle ne pouvait pas exister tant que l'attente etait aveugle. */
+/* ⚠️ LA POIGNEE DE MAIN CTRL9 — ELLE MANQUAIT, ET C'EST POURQUOI LE FIFO
+ * RESTAIT VIDE.
+ *
+ * Le pilote ecrivait sa commande dans CTRL9 et passait a la suite. La fiche
+ * QMI8658A Rev D (§5.10) decrit un protocole en QUATRE temps, pas un :
+ *   1. ecrire la commande dans CTRL9 ;
+ *   2. attendre que le composant leve CmdDone (STATUSINT bit 7) — c'est LUI
+ *      qui dit quand il a fini, et la duree depend de la commande ;
+ *   3. acquitter en ecrivant CTRL_CMD_ACK (0x00) dans CTRL9 ;
+ *   4. attendre que CmdDone retombe.
+ * « The host must acknowledge this by writing CTRL_CMD_ACK (0x00) to CTRL9
+ * register ». Sans les temps 2 a 4, la commande suivante arrive sur un
+ * composant qui n'a pas fini la precedente, et rien ne se passe.
+ *
+ * MESURE QUI L'A DESIGNE : `fifo attendus=64 lus=0`. Toutes les ecritures de
+ * configuration se relisaient pourtant conformes — le composant etait bien
+ * configure, il n'executait simplement jamais les commandes FIFO.
+ *
+ * Rend false sur expiration plutot que de continuer en aveugle : une commande
+ * non executee qui passe pour executee est precisement la valeur fausse
+ * d'apparence juste que ce projet refuse. */
+static bool commande_ctrl9(Qmi8658 *e, uint8_t commande)
+{
+    ecrire_registre(e, REG_CTRL9, commande);
+
+    /* ⚠️ SCRUTATION A LA MICROSECONDE, PAS A LA MILLISECONDE — corrige le
+     * 1er septembre 2026, quelques heures apres avoir ete introduite par moi.
+     *
+     * Cette poignee de main scrutait avec `delay(1)`. Elle coutait donc AU
+     * MINIMUM 2 ms par appel — une pour voir CmdDone monter, une pour le voir
+     * retomber — quelle que soit la vitesse reelle du composant. C'est sans
+     * consequence au demarrage. Mais `CMD_REQ_FIFO` est appelee A CHAQUE
+     * LECTURE DU FIFO, donc a chaque tour de la boucle d'acquisition, qui a
+     * une echeance de 1 ms.
+     *
+     * MESURE : la boucle est tombee a 163 tours/s au lieu de ~1000, avec
+     * 4846 us de travail par tour, et la charge du coeur temps reel a atteint
+     * 79 % contre les 30 % d'ENF-103. Le correctif d'hier soir etait devenu le
+     * defaut du jour.
+     *
+     * Le plafond total reste 100 ms — 2000 x 50 us — donc aucune commande
+     * lente n'est coupee plus tot qu'avant. Seule la GRANULARITE change : on
+     * rend la main des que le composant a fini, au lieu d'attendre le
+     * prochain tick du systeme. */
+    /* ⚠️ ON REGARDE AVANT D'ATTENDRE. Les deux boucles temporisaient
+     * SYSTEMATIQUEMENT avant leur premiere lecture, donc payaient 50 us x 2
+     * meme quand le composant avait deja fini — ce qui est le cas courant sur
+     * une commande aussi legere que REQ_FIFO. Sur un chemin parcouru a chaque
+     * milliseconde, une temporisation inutile n'est pas une precaution, c'est
+     * une echeance manquee. */
+    bool vu = ((lire_registre(e, REG_STATUSINT) & STATUSINT_CMD_DONE) != 0u);
+    for (uint16_t i = 0u; i < 2000u && !vu; ++i) {
+        delayMicroseconds(50);
+        vu = ((lire_registre(e, REG_STATUSINT) & STATUSINT_CMD_DONE) != 0u);
+    }
+    if (!vu) { return false; }
+
+    /* 2. acquitter, puis attendre que le drapeau retombe. */
+    ecrire_registre(e, REG_CTRL9, CMD_ACK);
+    if ((lire_registre(e, REG_STATUSINT) & STATUSINT_CMD_DONE) == 0u) {
+        return true;
+    }
+    for (uint16_t i = 0u; i < 2000u; ++i) {
+        delayMicroseconds(50);
+        if ((lire_registre(e, REG_STATUSINT) & STATUSINT_CMD_DONE) == 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool reset_verifie(Qmi8658 *e) __attribute__((unused));
+static bool reset_verifie(Qmi8658 *e)
+{
+    ecrire_registre(e, REG_RESET, RESET_MOTIF);
+    for (uint8_t essai = 1u; essai <= 30u; ++essai) {
+        delay(2);
+        e->diag.reset_resultat = lire_registre(e, REG_RST_RESULT);
+        e->diag.reset_essais   = essai;
+        if (e->diag.reset_resultat == RST_RESULT_VAL) { return true; }
+    }
+    e->echec = QMI8658_E_RESET;
+    return false;
+}
+
 static bool ecrire_et_verifier(Qmi8658 *e, uint8_t reg, uint8_t valeur)
 {
     ecrire_registre(e, reg, valeur);
@@ -142,6 +396,13 @@ static bool ecrire_et_verifier(Qmi8658 *e, uint8_t reg, uint8_t valeur)
     if (relu != valeur) {
         e->echec = QMI8658_E_RELECTURE;
         e->registre_fautif = reg;
+        /* ⚠️ LES DEUX OCTETS SONT CONSERVES, et c'est ce qui manquait pour
+           diagnostiquer : « relecture fausse » seul ne dit pas si l'ecriture a
+           ete IGNOREE (on relit alors le defaut du registre), si PERSONNE ne
+           repond (0x00), ou si l'adressage est faux (autre chose). Trois
+           causes opposees sous un seul message. */
+        e->valeur_ecrite = valeur;
+        e->valeur_relue  = relu;
         return false;
     }
     return true;
@@ -157,10 +418,11 @@ static bool ecrire_et_verifier(Qmi8658 *e, uint8_t reg, uint8_t valeur)
  * EF-102 « >= 1 kHz »). Arrondir vers le bas violerait l'exigence en silence. */
 static int odr_vers_code(uint16_t hz_demande)
 {
+    const uint32_t mhz_demande = (uint32_t)hz_demande * 1000u;
     int meilleur = -1;
     for (size_t i = 0; i < K_ODR_NB; ++i) {
-        if (k_odr_hz[i] >= hz_demande) {
-            if (meilleur < 0 || k_odr_hz[i] < k_odr_hz[meilleur]) {
+        if (k_odr_mhz[i] >= mhz_demande) {
+            if (meilleur < 0 || k_odr_mhz[i] < k_odr_mhz[meilleur]) {
                 meilleur = (int)i;
             }
         }
@@ -207,6 +469,7 @@ const char *qmi8658_texte_echec(Qmi8658Echec code)
         case QMI8658_OK:                return "ok";
         case QMI8658_E_CONFIG_INVALIDE: return "config invalide";
         case QMI8658_E_BUS_MUET:        return "bus SPI muet";
+        case QMI8658_E_RESET:           return "reset non confirme (0x4D)";
         case QMI8658_E_IDENTITE:        return "WHO_AM_I inattendu";
         case QMI8658_E_RELECTURE:       return "relecture registre fausse";
         case QMI8658_E_FIFO_INCOHERENT: return "compteur FIFO incoherent";
@@ -378,22 +641,58 @@ static bool autotest_fifo(Qmi8658 *e, uint16_t odr_hz)
     uint32_t duree_ms = (cible_ech * 1000u) / (uint32_t)odr_hz;
     if (duree_ms < 5u) { duree_ms = 5u; }
 
-    ecrire_registre(e, REG_CTRL9, CMD_RST_FIFO);
-    delay(2);
+    /* ⚠️ LA FENETRE EST MESUREE, PLUS SUPPOSEE — 1er septembre 2026.
+     *
+     * Le test remettait le FIFO a zero, attendait `duree_ms`, puis comparait le
+     * compte a `odr x duree_ms`. Il supposait donc que le seul temps ecoule
+     * etait celui du `delay`. C'est faux : la poignee de main CTRL9 (attente de
+     * CmdDone, acquittement, attente de retombee) prend plusieurs
+     * millisecondes, et a 7174,4 Hz chaque milliseconde vaut 43 mots de FIFO.
+     * Le banc trouvait `attendus=342 lus=468` et accusait le capteur.
+     *
+     * On borne donc la fenetre par deux horodatages reels, pris au plus pres
+     * des deux commandes qui l'ouvrent et la ferment. Un banc qui compare une
+     * mesure a une duree SUPPOSEE ne mesure pas le capteur : il mesure son
+     * propre modele du temps. */
+    (void)commande_ctrl9(e, CMD_RST_FIFO);
+    const uint32_t t0_us = micros();
     delay((unsigned long)duree_ms);
 
-    ecrire_registre(e, REG_CTRL9, CMD_REQ_FIFO);
+    const uint32_t t1_us = micros();
+    (void)commande_ctrl9(e, CMD_REQ_FIFO);
+    const uint32_t fenetre_us = t1_us - t0_us;
     uint8_t cnt[2] = { 0u, 0u };
-    lire_registres(e, REG_FIFO_CNT, cnt, 2u);   /* CNT puis STATUS, adjacents */
+    /* En rafale : deux octets adjacents, une seule transaction au lieu de
+       trois. Sur le chemin parcouru a chaque milliseconde, chaque transaction
+       evitee compte (voir `lire_rafale`). */
+    lire_rafale(e, REG_FIFO_CNT, cnt, 2u);      /* CNT puis STATUS, adjacents */
     uint16_t lus = (uint16_t)(((uint16_t)(cnt[1] & FIFO_ST_CNT_MSB) << 8) | cnt[0]);
 
-    uint32_t attendus = ((uint32_t)odr_hz * duree_ms) / 1000u;
+    /* ⚠️ L'UNITE DU COMPTEUR — corrigee le 1er septembre 2026, fiche en main.
+     *
+     * Ce test comparait un nombre de JEUX D'ECHANTILLONS a ce que rend
+     * FIFO_SMPL_CNT. La fiche QMI8658A §8.4 dit ce que compte ce registre, et
+     * ce ne sont pas des jeux : « The FIFO Sample Count is a 10-bit value and
+     * stored in FIFO_SMPL_CNT and FIFO_STATUS[1:0], UNIT IS WORD (two bytes) »,
+     * avec la formule `FIFO_Sample_Count (in byte) = 2 * (msb*256 + lsb)`.
+     *
+     * En 6DOF, un jeu d'echantillons porte six grandeurs de 16 bits
+     * (ax, ay, az, gx, gy, gz) — donc SIX MOTS. Le test comparait des jeux a
+     * des mots et trouvait un facteur six : `attendus=64 lus=420`. Le capteur
+     * etait juste ; c'est le banc qui comptait dans la mauvaise unite.
+     *
+     * ⚠️ Un banc qui se trompe d'unite ne se contente pas de rater : il
+     * accuse le materiel. Celui-ci a fait declarer « compteur FIFO
+     * incoherent » sur une centrale qui fonctionnait. */
+    const uint32_t mots_par_jeu = 6u;   /* 6DOF : 6 grandeurs de 16 bits */
+    uint32_t attendus = (uint32_t)(((uint64_t)odr_hz * (uint64_t)fenetre_us
+                                    * (uint64_t)mots_par_jeu) / 1000000ull);
     e->diag.autotest_ech_attendus = (uint16_t)attendus;
     e->diag.autotest_ech_lus      = lus;
 
     /* Vidange de ce qui a servi au test : on ne veut pas que ces echantillons
        partent dans le premier bloc du run avec un horodatage faux. */
-    ecrire_registre(e, REG_CTRL9, CMD_RST_FIFO);
+    (void)commande_ctrl9(e, CMD_RST_FIFO);
     delay(2);
 
     if (attendus == 0u) { return false; }
@@ -420,21 +719,72 @@ bool qmi8658_init(Qmi8658 *e, const Qmi8658Config *cfg)
     pinMode(e->cfg.broche_cs, OUTPUT);
     digitalWrite(e->cfg.broche_cs, HIGH);
 
-    /* --- reset logiciel, puis identite ------------------------------------ */
-    ecrire_registre(e, REG_RESET, RESET_MOTIF);
-    delay(15);                                  /* fiche : 15 ms de reprise */
-
-    /* ⚠️ LES DEUX OCTETS SONT LUS AVANT TOUT VERDICT, ET LA REVISION EST LUE
-       MEME SI L'IDENTITE EST FAUSSE — c'etait l'inverse jusqu'au lot A02, et
-       cela coutait exactement ce qu'il fallait pour diagnostiquer. En echec, le
-       diagnostic ne portait AUCUN octet : `[boot] QMI8658 : WHO_AM_I inattendu`
-       ne disait ni ce qui avait ete lu, ni a quoi cela avait ete compare. Une
-       lecture de plus coute trois microsecondes ; ne pas l'avoir a coute deux
-       jours. */
+    /* --- identite D ABORD, reset ensuite --------------------------------- */
+    /* ⚠️ L'IDENTITE EST LUE AVANT LE RESET — INVERSE LE 1er SEPTEMBRE 2026.
+     *
+     * L'ordre etait : reset, 15 ms, puis lecture. Il rendait 0x3E/0x3E la ou
+     * une lecture SANS ECRITURE PREALABLE, meme composant, meme vitesse, meme
+     * mode, meme ordre de bits, rend 0x05/0x7C — les valeurs exactes de la
+     * fiche. C'est la seule difference restante entre le chemin de l'auto-test
+     * (qui lit juste) et celui-ci (qui ecrivait d'abord).
+     *
+     * ⚠️ CE QUI EST ETABLI : une ecriture qui precede immediatement la premiere
+     * lecture empeche cette lecture d'aboutir. Mesure, reproductible.
+     * ⚠️ CE QUI NE L'EST PAS : pourquoi. Aucune source lue ne le documente, et
+     * l'ordre des bits complique le tableau — en LSB d'abord l'octet emis part
+     * lui aussi renverse, donc le reset n'ecrivait probablement PAS ce qu'il
+     * croyait ecrire. Ne pas inventer d'explication ici ; le lot suivant devra
+     * verifier ce que le reset ecrit reellement, et relire 0x4D (= 0x80 apres
+     * un reset reussi, fiche §5.9) pour le prouver au lieu de le supposer.
+     *
+     * Lire l'identite d'abord est de toute facon le bon ordre : on verifie a
+     * qui l'on parle AVANT de lui envoyer un ordre. */
     uint8_t qui = lire_registre(e, REG_WHO_AM_I);
     uint8_t rev = lire_registre(e, REG_REVISION);
     e->diag.who_am_i = qui;
     e->diag.revision = rev;
+
+    /* --- PAS DE RESET LOGICIEL, ET C'EST UNE MESURE QUI LE DIT ------------
+     *
+     * ⚠️ LE RESET LOGICIEL TUE LA LIAISON AVEC CE COMPOSANT. Releve du
+     * 1er septembre 2026, avec le reset rendu verifiable :
+     *
+     *     [boot] QMI8658 : r00=0x05 r01=0x7C          <- avant : il repond
+     *     [boot] QMI8658 : reset 0x4D=0x00 en 30 essai(s) ;
+     *                      who_am_i apres reset=0x00  <- apres : plus rien
+     *
+     * 0x4D ne vaut jamais 0x80 (fiche Rev D §7.4, le controle de reussite),
+     * meme apres 60 ms — quatre fois le maximum annonce — et le WHO_AM_I passe
+     * de 0x05 a 0x00. Le composant ne repond plus du tout.
+     *
+     * ⚠️ CE QUE CE RESET COUTAIT, ET PENDANT UN MOIS : il etait suivi d'un
+     * `delay(15)` aveugle, puis de la premiere ecriture de configuration. Comme
+     * la puce etait deja muette, cette ecriture ne portait pas, et l'echec
+     * ressortait sous le nom d'un AUTRE defaut — « relecture registre fausse ».
+     * Une attente non verifiee ne rate pas bruyamment : elle rate en accusant
+     * quelqu'un d'autre.
+     *
+     * POURQUOI S'EN PASSER EST LICITE, et non un contournement : la fiche
+     * Rev D §7.1 (Table 32, « Power-On Default ») dit que dans cet etat
+     * « Digital interfaces remain on allowing communication with the device.
+     * All configuration register values are preserved ». Rien n'exige un reset
+     * pour configurer. Et ce pilote ECRIT PUIS RELIT chacun des registres qui
+     * l'interessent (CTRL1..CTRL8, `ecrire_et_verifier`) : il ne depend donc
+     * d'aucun etat initial suppose, il impose le sien et le verifie.
+     *
+     * ⚠️ CE QUI N'EST PAS EXPLIQUE : pourquoi 0xB0 en 0x60 rend la puce muette
+     * alors que la fiche l'annonce recevable « from any modes » (§5.9). Le fait
+     * est mesure et reproductible ; le mecanisme ne l'est pas. `reset_verifie`
+     * est CONSERVEE, non appelee, pour que la mesure soit rejouable d'une
+     * ligne le jour ou on voudra reprendre la question. */
+
+    /* ⚠️ RELIRE L'IDENTITE APRES LE RESET, et c'est un temoin, pas une
+       precaution. Un releve du 1er septembre montre que selon le mode dans
+       lequel le reset est emis, les lectures qui suivent changent de reponse.
+       Si `who_am_i_apres_reset` differe de celui lu avant, le reset a casse le
+       lien — et on le saura par cette ligne au lieu de le deviner trois
+       ecritures plus loin. */
+    e->diag.who_am_i_apres_reset = lire_registre(e, REG_WHO_AM_I);
 
     if (qui == 0x00u || qui == 0xFFu) {
         /* MISO colle : pas de capteur, mauvaise broche CS, ou bus non demarre.
@@ -486,8 +836,15 @@ bool qmi8658_init(Qmi8658 *e, const Qmi8658Config *cfg)
     int code_fs_a = accel_fs_vers_code(e->cfg.pleine_echelle_accel_g);
     int code_fs_g = gyro_fs_vers_code(e->cfg.pleine_echelle_gyro_dps);
 
-    e->diag.odr_accel_reel_hz      = k_odr_hz[code_odr_a];
-    e->diag.odr_gyro_reel_hz       = k_odr_hz[code_odr_g];
+    /* ⚠️ ARRONDI FORCE, ET C'EST LE SEUL ENDROIT. Ces deux champs sont des
+       uint16_t en hertz ; les cadences reelles ne sont pas entieres. On arrondit
+       AU PLUS PROCHE et on publie la valeur exacte a cote, en milli-hertz, pour
+       que personne n'ait a deviner ce qui a ete perdu. 7174,4 Hz devient donc
+       7174 Hz ici, et 7174400 mHz dans le champ voisin. */
+    e->diag.odr_accel_reel_mhz     = k_odr_mhz[code_odr_a];
+    e->diag.odr_gyro_reel_mhz      = k_odr_mhz[code_odr_g];
+    e->diag.odr_accel_reel_hz      = (uint16_t)((k_odr_mhz[code_odr_a] + 500u) / 1000u);
+    e->diag.odr_gyro_reel_hz       = (uint16_t)((k_odr_mhz[code_odr_g] + 500u) / 1000u);
     e->diag.pleine_echelle_accel_g  = e->cfg.pleine_echelle_accel_g;
     e->diag.pleine_echelle_gyro_dps = e->cfg.pleine_echelle_gyro_dps;
 
@@ -575,7 +932,7 @@ bool qmi8658_init(Qmi8658 *e, const Qmi8658Config *cfg)
             return false;
         }
     } else {
-        ecrire_registre(e, REG_CTRL9, CMD_RST_FIFO);
+        (void)commande_ctrl9(e, CMD_RST_FIFO);
         delay(2);
     }
 
@@ -633,18 +990,65 @@ uint16_t qmi8658_lire_fifo(Qmi8658 *e, Qmi8658Bloc *bloc, uint64_t maintenant_us
     bloc->ticks_capteur   = 0u;
 
     /* --- combien y a-t-il a lire ? ---------------------------------------- */
-    ecrire_registre(e, REG_CTRL9, CMD_REQ_FIFO);
+    (void)commande_ctrl9(e, CMD_REQ_FIFO);
 
     uint8_t cnt[2];
-    lire_registres(e, REG_FIFO_CNT, cnt, 2u);      /* CNT (0x15), STATUS (0x16) */
-    uint16_t dispo  = (uint16_t)(((uint16_t)(cnt[1] & FIFO_ST_CNT_MSB) << 8) | cnt[0]);
+    lire_rafale(e, REG_FIFO_CNT, cnt, 2u);         /* CNT (0x15), STATUS (0x16) */
+
+    /* ⚠️ CE COMPTEUR EST EN MOTS DE DEUX OCTETS, PAS EN ECHANTILLONS — et
+     * l'oublier ici a empeche la centrale de produire LE MOINDRE echantillon.
+     *
+     * Fiche QMI8658A §8.4, verbatim : « The FIFO Sample Count is a 10-bit value
+     * and stored in FIFO_SMPL_CNT and FIFO_STATUS[1:0], unit is word (two
+     * bytes) ». En 6DOF un jeu porte six grandeurs de 16 bits, donc SIX MOTS.
+     *
+     * Le code comparait ce compte EN MOTS a `fifo_taille_ech`, qui est une
+     * profondeur EN JEUX (128). Un FIFO plein annonce 768 mots : la garde
+     * « incoherence » se declenchait donc a CHAQUE tour, remettait le FIFO a
+     * zero et rendait 0. Vu de l'exterieur : auto-test vert au demarrage,
+     * capteur configure, cadence correcte — et zero echantillon, pour toujours.
+     *
+     * ⚠️ ET C'EST LA MEME ERREUR QUE J'AVAIS DEJA CORRIGEE DANS `autotest_fifo`
+     * QUELQUES HEURES PLUS TOT. Corriger une unite a UN des deux endroits qui
+     * l'emploient, c'est laisser le defaut entier avec la moitie de son
+     * symptome en moins — et c'est ce qui a fait croire que « la centrale
+     * acquiert » alors qu'elle ne produisait rien. La conversion est desormais
+     * faite UNE FOIS, ici, au plus pres de la lecture du registre. */
+    const uint16_t dispo_mots   = (uint16_t)(((uint16_t)(cnt[1] & FIFO_ST_CNT_MSB) << 8)
+                                             | cnt[0]);
+    const uint16_t mots_par_ech = (uint16_t)(e->octets_par_ech / 2u);
+    uint16_t dispo  = (mots_par_ech > 0u) ? (uint16_t)(dispo_mots / mots_par_ech) : 0u;
     uint8_t  statut = cnt[1];
+    e->diag.dernier_dispo_mots = dispo_mots;
+    e->diag.dernier_statut_fifo = statut;
+    e->diag.nb_appels_fifo++;
 
     if (dispo == 0u) { return 0u; }
 
-    /* Sous le seuil : on repasse plus tard. Lecture NON BLOQUANTE — on n'attend
-       jamais que le FIFO se remplisse, c'est le coeur 1 qui decide quand. */
-    if (dispo < e->cfg.fifo_seuil_ech) { return 0u; }
+    /* ⚠️ LE SEUIL LOGICIEL EST SUPPRIME, ET IL CONTREDISAIT SON PROPRE
+     * COMMENTAIRE. Celui-ci annonce « lecture NON BLOQUANTE — on n'attend
+     * jamais que le FIFO se remplisse, c'est le coeur 1 qui decide quand », et
+     * la ligne juste en dessous faisait exactement l'inverse : elle refusait de
+     * lire tant que le FIFO n'avait pas atteint 64 jeux.
+     *
+     * ⚠️ CE QUE CELA COUTAIT : TOUT. Mesure du 2 septembre 2026 —
+     *     FIFO brut=342 mots -> 57 jeux,  seuil=64
+     * Le FIFO plafonne autour de 57 jeux et le seuil en exige 64 : la condition
+     * etait TOUJOURS vraie, la fonction rendait TOUJOURS 0. La centrale
+     * s'identifiait, se configurait, passait son auto-test FIFO au demarrage —
+     * et ne produisait pas un seul echantillon. Auto-test au vert, zero donnee :
+     * exactement le mode de defaillance que ce projet combat.
+     *
+     * Rien ne justifie ce seuil cote logiciel. Le coeur 1 passe toutes les
+     * millisecondes ; ce qu'il trouve, il le prend. Le seuil materiel
+     * (REG_FIFO_WTM) reste ecrit, il sert l'interruption, pas cette lecture.
+     *
+     * ⚠️ CE QUI RESTE INEXPLIQUE, et qu'il ne faut pas enterrer : pourquoi le
+     * FIFO plafonne vers 342 mots alors que `fifo_taille_ech` vaut 128 jeux
+     * (768 mots). Le fait est mesure ; le mecanisme ne l'est pas. Le compte
+     * brut est publie dans `diag.dernier_dispo_mots` avec le statut du FIFO,
+     * pour que la question reste posee au lieu de disparaitre. */
+    if (dispo == 0u) { return 0u; }
 
     /* Incoherence : le compteur annonce plus que la profondeur du FIFO. On ne
        publie RIEN — un tampon partiellement rempli d'octets de rang inconnu
@@ -652,7 +1056,7 @@ uint16_t qmi8658_lire_fifo(Qmi8658 *e, Qmi8658Bloc *bloc, uint64_t maintenant_us
        et on le compte (ENF-306 : le manque est trace, pas comble). */
     if (dispo > e->cfg.fifo_taille_ech) {
         e->diag.nb_lectures_incoherentes++;
-        ecrire_registre(e, REG_CTRL9, CMD_RST_FIFO);
+        (void)commande_ctrl9(e, CMD_RST_FIFO);
         bloc->drapeaux_accel |= AIRC_Q_SOURCE_ABSENTE;
         bloc->drapeaux_gyro  |= AIRC_Q_SOURCE_ABSENTE;
         return 0u;
@@ -662,7 +1066,30 @@ uint16_t qmi8658_lire_fifo(Qmi8658 *e, Qmi8658Bloc *bloc, uint64_t maintenant_us
 
     /* --- transfert ------------------------------------------------------- */
     size_t octets = (size_t)dispo * (size_t)e->octets_par_ech;
-    lire_registres(e, REG_FIFO_DATA, e->tampon, octets);
+    /* ⚠️ RAFALE, PAS OCTET PAR OCTET — voir `lire_rafale`. C'est ce seul appel
+       qui faisait passer la charge du coeur temps reel a 80 %. */
+    lire_rafale(e, REG_FIFO_DATA, e->tampon, octets);
+
+    /* ⚠️ REMETTRE LE FIFO EN MODE ECRITURE — SANS CETTE LIGNE IL NE SE REMPLIT
+     * PLUS JAMAIS.
+     *
+     * Fiche QMI8658A Rev D, §5.10.6.3, verbatim : « After reading the FIFO
+     * data, host must set FIFO_CTRL.FIFO_rd_mode to 0 by write the FIFO_CTRL
+     * register, which will cause the FIFO_STATUS.FIFO_WTM/FIFO_FULL to be
+     * cleared ». Et Table 24, FIFO_CTRL bit 7 : « This bit is automatically set
+     * by using a CTRL9 command. It must be cleared again [...] so that filling
+     * data to the FIFO can resume. »
+     *
+     * CMD_REQ_FIFO bascule donc le FIFO en mode LECTURE, et il y reste tant que
+     * l'hote ne l'en sort pas. Le pilote ne l'en sortait jamais.
+     *
+     * MESURE : 1 seul bloc lu (56 echantillons, gravite correcte) sur 5078
+     * interrogations, puis `FIFO brut = 0 mots` pour toujours. Le capteur avait
+     * livre ses donnees une fois et attendait qu'on le relance.
+     *
+     * `fifo_ctrl_ecrit` porte deja le bit 7 a zero — c'est la valeur de
+     * configuration ecrite a l'init. La reecrire telle quelle suffit. */
+    ecrire_registre(e, REG_FIFO_CTRL, e->fifo_ctrl_ecrit);
 
     /* Horodatage capteur pris IMMEDIATEMENT apres le transfert : c'est l'ancre
        du bloc, appariee a `maintenant_us` fourni par l'appelant. */

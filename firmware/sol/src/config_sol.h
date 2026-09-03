@@ -67,10 +67,22 @@
 #define AIRC_SOL_RADIO_SPI_HZ        2000000u
 #endif
 
-/* Frequence de travail. `config/vehicule-A.cfg` : bande_khz = 915000.
- * Les deux boites portent l'indication 915 MHz (materiel-verifie.md §4). */
+/* Frequence de travail. DOIT etre identique a `bande_khz` de
+ * `config/vehicule-A.cfg` — deux valeurs differentes et les cartes ne
+ * s'entendent pas du tout.
+ *
+ * ⚠️ 922 MHz depuis le 1er septembre 2026, c'etait 915000. 915 MHz est HORS
+ * de la bande ISM legale du lieu d'usage : la Coree du Sud alloue
+ * 920,0-923,0 MHz (region « KR »), 23 dBm, 100 % de duty cycle. La station sol
+ * n'a pas de carte SD et ne lit aucune configuration : cette constante EST sa
+ * seule source. Elle ne peut donc pas etre laissee en retard sur le vehicule.
+ *
+ * Le materiel suit sans changement : les deux boites portent l'indication
+ * 915 MHz (materiel-verifie.md §4), et le SX1262 de cette variante couvre
+ * ~902-928 MHz. La puissance des trois modes (17/22 dBm) est deja sous le
+ * plafond de 23 dBm. */
 #ifndef AIRC_SOL_FREQ_KHZ
-#define AIRC_SOL_FREQ_KHZ            915000u
+#define AIRC_SOL_FREQ_KHZ            922000u
 #endif
 
 /* Mot de synchronisation LoRa. 0x12 = reseau prive (valeur RadioLib par

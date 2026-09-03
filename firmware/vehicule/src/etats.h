@@ -313,6 +313,10 @@ typedef struct {
 
 const char *etats_nom_motif_energie(MotifEnergie motif);
 
+/* Meme motif, en 13 caracteres au maximum : l'ecran de bord n'a pas la place
+ * des phrases. Voir le commentaire d'implementation dans etats.cpp. */
+const char *etats_code_motif_energie(MotifEnergie motif);
+
 /* ===========================================================================
  *  5. ARMEMENT — CDC EF-904, EF-406
  *
@@ -379,6 +383,8 @@ typedef struct {
 
     /* --- energie --- */
     EstimationEnergie energie;
+    /* Vrai si VBUS alimente la carte — voir etats_signaler_alimentation_externe. */
+    bool              alimentation_externe;
     bool          soc_initial_connu;
     uint32_t      soc_initial_pmille;
     int64_t       charge_consommee_ma_us;   /* comptage coulometrique */
@@ -492,6 +498,26 @@ void etats_maj_energie(Etats *e, uint64_t maintenant_us, bool mesure_valide,
                        uint16_t tension_mv, int16_t courant_ma);
 
 const EstimationEnergie *etats_energie(const Etats *e);
+
+/* ---------------------------------------------------------------------------
+ *  ALIMENTATION EXTERNE — CDC EF-251, precision du 1er septembre 2026
+ *
+ *  ⚠️ POURQUOI CE SIGNAL EXISTE. EF-251 fait passer STAND en VEILLE apres une
+ *  periode d'immobilite, et EF-258 y coupe l'ecran. C'est juste SUR BATTERIE :
+ *  la veille est une economie d'energie. Branche en USB au stand, elle
+ *  n'economise rien — elle eteint l'ecran au bout de deux minutes pendant
+ *  qu'on travaille dessus, ce qui se lit comme une panne et non comme une
+ *  politique. L'operateur l'a signale comme un defaut, et il avait raison de
+ *  le lire ainsi : rien ne l'annoncait.
+ *
+ *  La regle ajoutee est donc etroite et defendable : PAS DE MISE EN VEILLE PAR
+ *  TEMPORISATION TANT QU'UNE SOURCE EXTERNE ALIMENTE LA CARTE. Tout le reste
+ *  est inchange — les transitions par activite, par armement, par energie
+ *  critique ne sont pas touchees.
+ *
+ *  Defaut : `false`. Une carte qui ne sait pas se met en veille, comme avant.
+ * ------------------------------------------------------------------------- */
+void etats_signaler_alimentation_externe(Etats *e, bool presente);
 
 /* ---------------------------------------------------------------------------
  *  Lectures

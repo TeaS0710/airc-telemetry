@@ -145,7 +145,7 @@ static const DescCle k_cles_vehicule[] = {
 
 { SV_ENERGIE,     "veille_apres_s",      VAL_ENTIER, OFFV(veille_apres_s),                   0, 1,          86400,     NULL },
 { SV_ENERGIE,     "sommeil_apres_s",     VAL_ENTIER, OFFV(sommeil_apres_s),                  0, 1,          86400,     NULL },
-{ SV_ENERGIE,     "oled_hors_stand",     VAL_ENTIER, OFFV(oled_hors_stand),                  0, 0,          1,         NULL },
+{ SV_ENERGIE,     "oled_au_stand",       VAL_ENTIER, OFFV(oled_au_stand),                    0, 0,          1,         NULL },
 { SV_ENERGIE,     "seuil_autonomie_pct", VAL_ENTIER, OFFV(seuil_autonomie_pct),              0, 0,          100,       NULL },
 
 /* [incertitudes] — voir config.h. Toutes trois OPTIONNELLES : absentes, elles
@@ -734,7 +734,13 @@ void config_defauts_vehicule(ConfigVehicule *sortie)
     sortie->pre_declenchement_s  = 10;       /* EF-203  */
     sortie->spectre_brut         = 1;        /* EF-408c */
 
-    sortie->bande_khz            = 915000;   /* 915 MHz confirme, materiel-verifie.md §4 */
+    /* ⚠️ 922 MHz, pas 915 — corrige le 1er septembre 2026. 915 MHz est hors
+       de la bande ISM coreenne (920,0-923,0 MHz, region KR). C'est le DEFAUT
+       de secours : il s'applique quand la carte SD est illisible, donc
+       precisement quand personne ne peut corriger la valeur. Il doit donc etre
+       legal a lui seul. Le materiel suit : variante 915, le SX1262 couvre
+       902-928 MHz. Justification complete dans config/vehicule-A.cfg. */
+    sortie->bande_khz            = 922000;
     sortie->mode_radio           = CONFIG_RADIO_CLASSIQUE;
     sortie->puissance_adaptative = 1;        /* EF-307 */
 
@@ -745,7 +751,7 @@ void config_defauts_vehicule(ConfigVehicule *sortie)
 
     sortie->veille_apres_s       = 120;      /* EF-251 */
     sortie->sommeil_apres_s      = 900;      /* EF-253 */
-    sortie->oled_hors_stand      = 0;        /* EF-258 */
+    sortie->oled_au_stand        = 1;        /* EF-258 — ecran allume au stand */
     sortie->seuil_autonomie_pct  = 20;       /* EF-257 */
 }
 

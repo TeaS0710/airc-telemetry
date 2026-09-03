@@ -191,6 +191,35 @@ const char *etats_nom_motif_reglage(MotifReglageInvalide motif)
     return "inconnu";
 }
 
+/* ⚠️ FORME COURTE, POUR L'ECRAN — ajoutee le 1er septembre 2026.
+ *
+ * `etats_nom_motif_energie` rend des phrases : « consommation moyenne nulle »,
+ * 25 caracteres. L'ecran de bord compose « bat %umV ?%s » sur 25 COLONNES, dont
+ * douze sont deja prises par « bat 2221mV ? ». Le motif etait donc coupe a
+ * treize caracteres et s'affichait « bat 2221mV ?consommation> » — le « > »
+ * etant la marque de troncature d'`ecran_champ`.
+ *
+ * ⚠️ La marque a fait son travail : elle a rendu la coupure VISIBLE au lieu de
+ * la taire. Ce qui manquait, c'etait un texte taille pour la place disponible.
+ * On ne raccourcit pas les phrases longues — elles servent au journal et au
+ * rapport, ou la place ne manque pas — on ajoute une forme courte pour le seul
+ * consommateur qui est a l'etroit.
+ *
+ * Contrainte : 13 caracteres au maximum, marge zero. Toute nouvelle valeur doit
+ * la respecter, et `test_ecran_bord.cpp` la garde. */
+const char *etats_code_motif_energie(MotifEnergie motif)
+{
+    switch (motif) {
+    case ENERGIE_VALIDE:              return "valide";        /*  6 */
+    case ENERGIE_SOURCE_ABSENTE:      return "pmu muet";      /*  8 */
+    case ENERGIE_SOC_INITIAL_INCONNU: return "soc initial?";  /* 12 */
+    case ENERGIE_EN_CHARGE:           return "en charge";     /*  9 */
+    case ENERGIE_CONSOMMATION_NULLE:  return "conso nulle";   /* 11 */
+    case ENERGIE_CAPACITE_INCONNUE:   return "capacite?";     /*  9 */
+    }
+    return "inconnu";
+}
+
 const char *etats_nom_motif_energie(MotifEnergie motif)
 {
     switch (motif) {
@@ -505,7 +534,11 @@ bool etats_maj(Etats *e, uint64_t maintenant_us, EtatsTransition *transition)
     switch (e->etat) {
     case ETAT_STAND: {
         const uint64_t inactif = ecoule_us(maintenant_us, e->t_derniere_activite_us);
-        if (inactif >= e->reglages.veille_apres_us) {
+        /* ⚠️ PAS DE VEILLE SOUS ALIMENTATION EXTERNE — voir le commentaire de
+           `etats_signaler_alimentation_externe` dans etats.h. La veille est une
+           ECONOMIE D'ENERGIE ; branche en USB elle n'economise rien et ne fait
+           qu'eteindre l'ecran au stand pendant qu'on travaille dessus. */
+        if (inactif >= e->reglages.veille_apres_us && !e->alimentation_externe) {
             demander_annonce(e, ETAT_VEILLE, maintenant_us);
         }
         break;
@@ -875,6 +908,12 @@ void etats_maj_energie(Etats *e, uint64_t maintenant_us, bool mesure_valide,
     /* CDC EF-257 — l'alerte CAUTION est levee par l'appelant sur ce drapeau ;
      * elle n'a de sens que si l'estimation est valide. */
     g->sous_seuil_autonomie = (g->charge_restante_pct < e->reglages.seuil_autonomie_pct);
+}
+
+void etats_signaler_alimentation_externe(Etats *e, bool presente)
+{
+    if (e == NULL) { return; }
+    e->alimentation_externe = presente;
 }
 
 const EstimationEnergie *etats_energie(const Etats *e)

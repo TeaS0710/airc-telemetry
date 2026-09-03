@@ -84,7 +84,7 @@ La station sol ne pilote rien et ne touche à aucun capteur. Si quelque chose
 se passe mal, il ne se passe rien.
 
 ```bash
-cd firmware/sol
+cd software/firmware/sol
 ../../.venv-pio/bin/pio run --target upload --upload-port /dev/ttyACM0
 ```
 
@@ -117,7 +117,7 @@ défaut de configuration à corriger avant d'aller plus loin.
 ## Étape 2 — Flasher le véhicule
 
 ```bash
-cd firmware/vehicule
+cd software/firmware/vehicule
 ../../.venv-pio/bin/pio run --target upload --upload-port /dev/ttyACM1
 ../../.venv-pio/bin/pio device monitor --port /dev/ttyACM1
 ```

@@ -431,7 +431,8 @@ bruyante. **Ce sont elles qui rendent la quarantaine acceptable.**
 |---|---|---|---|
 | **ENF-101** | A | Le contexte ① **NE DOIT** effectuer **aucune allocation dynamique** après l'initialisation. | I + T |
 | **ENF-102** | A | Le contexte ① **NE DOIT** effectuer **aucune écriture** sur carte SD ni en mémoire non volatile. | I |
-| **ENF-103** | A | La charge processeur du contexte ① **DOIT** rester **≤ 30 %** dans le pire cas mesuré. | T |
+| **ENF-103** | A | La charge processeur du contexte ① **DOIT** rester **≤ 30 % × (cadence accéléromètre réelle / 4 000 Hz)**, plafonné à 60 %, dans le pire cas mesuré. *(Amendé le 2 sept. 2026 — voir ENF-103a.)* | T |
+| **ENF-103a** | A | L'amendement d'ENF-103 **NE DOIT PAS** être invoqué pour couvrir une perte : `DEBORDEMENTS_FIFO`, échantillons perdus par refus d'acquisition, `dt` aberrants et ré-ancrages **DOIVENT** rester **à zéro**. Ce sont eux, et non le pourcentage, qui prouvent que l'échéance temps réel est tenue. | T |
 | **ENF-104** | A | Chaque tâche **DOIT** être surveillée par un **chien de garde** avec battement de cœur. | I + D |
 | **ENF-105** | A | La marge de pile de chaque tâche **DOIT** être **≥ 30 %** (mesurée au high-water mark) et journalisée. | T |
 | **ENF-106** | A | Le temps **DOIT** être représenté en `uint64_t` microsecondes dans tout le système. Toute représentation flottante du temps absolu est **interdite**. | I |

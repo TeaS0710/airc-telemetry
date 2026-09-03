@@ -481,6 +481,42 @@ static void test_analyseur(void)
 /* ===========================================================================
  *  Plausibilite
  * ========================================================================= */
+/* ⚠️ LE PREDICAT DE FIX — ajoute le 2 septembre 2026, apres que son absence
+   ait fait EMETTRE DES COORDONNEES SANS FIX. Le message NAV-PVT porte toujours
+   une latitude et une longitude, meme sans fix ; le firmware les recopiait et
+   annoncait « fix connu ». Releve sur silicium, carte immobile en interieur :
+   fix=0 et pourtant lat=-23492660 lon=151319010, une position en Australie.
+   Tout l'aval s'y fiait — les deux charges radio ET une condition
+   d'armement. */
+static void test_fix_porte_position(void)
+{
+    titre("Fix GNSS — quel type porte VRAIMENT une position");
+
+    VERIF(!airc_fix_porte_position(AIRC_FIX_AUCUN),
+             "fixType 0 (pas de fix) : AUCUNE position");
+    VERIF(airc_fix_porte_position(AIRC_FIX_ESTIME),
+             "fixType 1 (estime) : position");
+    VERIF(airc_fix_porte_position(AIRC_FIX_2D),
+             "fixType 2 (2D) : position");
+    VERIF(airc_fix_porte_position(AIRC_FIX_3D),
+             "fixType 3 (3D) : position");
+    VERIF(airc_fix_porte_position(AIRC_FIX_GNSS_ESTIME),
+             "fixType 4 (GNSS + estime) : position");
+
+    /* ⚠️ LE CAS QUI JUSTIFIE A LUI SEUL D'AVOIR ECRIT CE PREDICAT UNE FOIS.
+       « Temps seul » EST un fix pour le recepteur : un test naif
+       `type_fix != 0` l'accepterait et publierait une position inexistante.
+       C'est exactement la forme du defaut qu'on vient de corriger. */
+    VERIF(!airc_fix_porte_position(AIRC_FIX_TEMPS_SEUL),
+             "fixType 5 (temps seul) : AUCUNE position — le piege du "
+             "test naif « != 0 »");
+
+    /* Toute valeur hors protocole est refusee : une trame corrompue ne doit
+       pas pouvoir fabriquer une position. */
+    VERIF(!airc_fix_porte_position(6u),  "fixType 6 inconnu : refuse");
+    VERIF(!airc_fix_porte_position(255u), "fixType 255 (trame corrompue) : refuse");
+}
+
 static void test_plausibilite(void)
 {
     titre("Plausibilite");
@@ -773,6 +809,235 @@ static void test_charges_radio(void)
 
 
 /* ===========================================================================
+ *  Charge LIEN — CDC EF-309, EF-502
+ *
+ *  ⚠️ POURQUOI CE BANC EXISTE, ET POURQUOI IL EST DANS LE NOYAU COMMUN.
+ *  Jusqu'au 2 septembre 2026, cette charge etait serialisee dans
+ *  `firmware/sol/src/trame_lien.cpp` — un fichier qu'aucun banc natif ne
+ *  compilait et qu'aucun consommateur autre que la station ne pouvait lire. La
+ *  station mesurait donc le RSSI, l'emettait a chaque paquet, et le PC
+ *  publiait `rssi_dbm = None` faute de format partage a decoder. Elle vit
+ *  maintenant dans `commun/trame_lien.c`, et ces tests sont ce qui rend la
+ *  disposition documentee VERIFIEE plutot que promise.
+ *
+ *  Ce qui est eprouve ici, dans l'ordre : l'aller-retour de TOUS les champs,
+ *  la disposition octet par octet (c'est elle qui voyage, pas la structure),
+ *  les refus, et le chemin complet station -> fil -> analyseur PC.
+ * ========================================================================= */
+
+typedef struct {
+    int          nb;
+    AircResultat resultat;
+    uint8_t      type;
+    uint8_t      longueur;
+    uint8_t      charge[AIRC_CHARGE_MAX];
+} CollecteLien;
+
+static void collecter_lien(const AircTrame *t, AircResultat r, void *ctx)
+{
+    CollecteLien *c = (CollecteLien *)ctx;
+    c->nb++;
+    c->resultat = r;
+    c->type     = t->type;
+    c->longueur = t->longueur_charge;
+    memcpy(c->charge, t->u.brut, t->longueur_charge);
+}
+
+/* Remplit chaque champ d'une valeur DISTINCTE : deux champs echanges par
+   erreur dans la serialisation resteraient invisibles avec des zeros ou des
+   valeurs repetees. */
+static void lien_remplir(AircLienEtat *v)
+{
+    memset(v, 0, sizeof *v);
+    v->drapeaux            = AIRC_LIEN_D_SILENCE | AIRC_LIEN_D_ENDORMISSEMENT;
+    v->mode_radio_actif    = 2u;              /* BALISE */
+    v->nb_trames_relayees  = 7u;
+    v->t_reception_us      = 0x0123456789ABCDEFull;
+    v->d_traitement_us     = 900001u;
+    v->rssi_ddbm           = -1187;           /* -118,7 dBm : le signe compte */
+    v->snr_ddb             = -95;             /* -9,5 dB : negatif en LoRa    */
+    v->erreur_frequence_hz = -4321;
+    v->longueur_paquet     = 250u;
+    v->sequence_reference  = 65001u;
+    v->pertes_paquet       = 13u;
+    v->silence_ms          = 123456u;
+
+    v->cumul_paquets            = 1001u;
+    v->cumul_paquets_muets      = 1002u;
+    v->cumul_trames_ok          = 1003u;
+    v->cumul_type_inconnu       = 1004u;
+    v->cumul_crc_faux           = 1005u;
+    v->cumul_crc_lora           = 1006u;
+    v->cumul_malformees         = 1007u;
+    v->cumul_resync             = 1008u;
+    v->cumul_octets_rejetes     = 1009u;
+    v->cumul_pertes_sequence    = 1010u;
+    v->cumul_sauts_ignores      = 1011u;
+    v->cumul_relais_non_fideles = 1012u;
+    v->cumul_blocs_usb_perdus   = 1013u;
+    v->cumul_erreurs_radio      = 1014u;
+    v->cumul_commandes_emises   = 1015u;
+    v->cumul_cmd_refusees       = 1016u;
+    v->cumul_pont_troncatures   = 1017u;
+    v->cumul_pont_erreurs_encodage = 1018u;
+}
+
+static void test_trame_lien(void)
+{
+    titre("Charge LIEN — station sol, EF-309");
+
+    AircLienEtat v;
+    lien_remplir(&v);
+
+    uint8_t charge[AIRC_LIEN_TAILLE_CHARGE];
+    size_t  n = airc_lien_serialiser(&v, charge, sizeof charge);
+    VERIF(n == (size_t)AIRC_LIEN_TAILLE_CHARGE,
+          "la charge LIEN serialise 106 octets");
+
+    /* --- 1. aller-retour : AUCUN champ ne se perd ------------------------- */
+    /* Pre-remplie de 0xEE : un champ que le deserialiseur oublierait ne
+       ressortirait pas a zero par hasard, il ressortirait a 0xEEEE... et le
+       test le verrait. */
+    AircLienEtat r;
+    memset(&r, 0xEE, sizeof r);
+    VERIF(airc_lien_deserialiser(charge, n, &r) == true,
+          "la charge LIEN se relit");
+
+    VERIF(r.drapeaux == v.drapeaux
+          && (r.drapeaux & AIRC_LIEN_D_ENDORMISSEMENT) != 0u,
+          "⚠️ EF-255 : le drapeau d'endormissement survit — sans lui le PC "
+          "prendrait un sommeil ANNONCE pour un silence radio");
+    VERIF(r.mode_radio_actif == 2u, "mode radio actif preserve");
+    VERIF(r.nb_trames_relayees == 7u, "nombre de trames relayees preserve");
+    VERIF(r.t_reception_us == 0x0123456789ABCDEFull,
+          "horodatage de reception 64 bits preserve (EF-502)");
+    VERIF(r.d_traitement_us == 900001u, "duree de traitement preservee");
+    VERIF(r.rssi_ddbm == -1187, "RSSI negatif preserve (signe et valeur)");
+    VERIF(r.snr_ddb == -95, "SNR negatif preserve");
+    VERIF(r.erreur_frequence_hz == -4321, "erreur de frequence negative preservee");
+    VERIF(r.longueur_paquet == 250u, "longueur du paquet preservee");
+    VERIF(r.sequence_reference == 65001u, "sequence de reference preservee");
+    VERIF(r.pertes_paquet == 13u, "pertes du paquet preservees");
+    VERIF(r.silence_ms == 123456u, "duree de silence preservee");
+
+    VERIF(r.cumul_paquets == 1001u && r.cumul_paquets_muets == 1002u
+          && r.cumul_trames_ok == 1003u && r.cumul_type_inconnu == 1004u
+          && r.cumul_crc_faux == 1005u && r.cumul_crc_lora == 1006u,
+          "cumuls 1 a 6 preserves, dans l'ordre");
+    VERIF(r.cumul_malformees == 1007u && r.cumul_resync == 1008u
+          && r.cumul_octets_rejetes == 1009u && r.cumul_pertes_sequence == 1010u
+          && r.cumul_sauts_ignores == 1011u && r.cumul_relais_non_fideles == 1012u,
+          "cumuls 7 a 12 preserves, dans l'ordre");
+    VERIF(r.cumul_blocs_usb_perdus == 1013u && r.cumul_erreurs_radio == 1014u
+          && r.cumul_commandes_emises == 1015u && r.cumul_cmd_refusees == 1016u
+          && r.cumul_pont_troncatures == 1017u
+          && r.cumul_pont_erreurs_encodage == 1018u,
+          "⚠️ ENF-306 : les six derniers cumuls — dont commandes refusees, "
+          "troncatures et erreurs d'encodage du pont — arrivent jusqu'au bout");
+
+    /* --- 2. la DISPOSITION SUR LE FIL, octet par octet -------------------- */
+    /* C'est elle qui voyage, pas la structure C. Ces trois ancres tiennent le
+       tableau documente dans trame_lien.h : debut, milieu et FIN de charge. */
+    VERIF(charge[0] == (uint8_t)AIRC_LIEN_VERSION_CHARGE,
+          "octet 0 = numero de version de charge");
+    VERIF(charge[4] == 0xEFu && charge[5] == 0xCDu && charge[6] == 0xABu
+          && charge[7] == 0x89u && charge[8] == 0x67u && charge[9] == 0x45u
+          && charge[10] == 0x23u && charge[11] == 0x01u,
+          "offset 4 : horodatage u64 en petit-boutiste");
+    VERIF(charge[16] == 0x5Du && charge[17] == 0xFBu,
+          "offset 16 : RSSI i16 petit-boutiste (-1187 = 0xFB5D)");
+    VERIF(charge[102] == 0xFAu && charge[103] == 0x03u
+          && charge[104] == 0x00u && charge[105] == 0x00u,
+          "offset 102 : le DERNIER cumul est bien le dernier des 106 octets");
+
+    /* --- 3. la sentinelle « je ne sais pas » --------------------------- */
+    /* ⚠️ 0x8000 vaut -32768. Un lecteur qui divise par 10 sans tester la
+       sentinelle publie « -3276,8 dBm » : un nombre, dans la bonne unite,
+       parfaitement faux. Il doit donc voyager INTACT jusqu'au lecteur, qui
+       seul peut dire « inconnu » (pc/protocole.py, lire_lien). */
+    v.rssi_ddbm = AIRC_LIEN_RSSI_INDISPONIBLE;
+    v.snr_ddb   = AIRC_LIEN_SNR_INDISPONIBLE;
+    n = airc_lien_serialiser(&v, charge, sizeof charge);
+    memset(&r, 0xEE, sizeof r);
+    VERIF(n == (size_t)AIRC_LIEN_TAILLE_CHARGE
+          && airc_lien_deserialiser(charge, n, &r)
+          && r.rssi_ddbm == AIRC_LIEN_RSSI_INDISPONIBLE
+          && r.snr_ddb == AIRC_LIEN_SNR_INDISPONIBLE,
+          "⚠️ la sentinelle INDISPONIBLE traverse intacte : « je ne sais pas » "
+          "ne doit jamais devenir -3276,8 dBm");
+
+    /* --- 4. les refus ----------------------------------------------------- */
+    uint8_t petit[AIRC_LIEN_TAILLE_CHARGE];
+    memset(petit, 0xA5, sizeof petit);
+    VERIF(airc_lien_serialiser(&v, petit, AIRC_LIEN_TAILLE_CHARGE - 1u) == 0u,
+          "un tampon trop petit fait REFUSER la serialisation");
+    VERIF(petit[0] == 0xA5u && petit[AIRC_LIEN_TAILLE_CHARGE - 1u] == 0xA5u,
+          "⚠️ et elle n'ecrit RIEN avant de refuser — le controle de taille "
+          "est en entree, pas apres coup");
+    VERIF(airc_lien_serialiser(NULL, charge, sizeof charge) == 0u,
+          "serialisation d'un etat nul refusee");
+
+    VERIF(airc_lien_deserialiser(charge, AIRC_LIEN_TAILLE_CHARGE - 1u, &r) == false,
+          "une charge LIEN tronquee est REFUSEE (jamais completee de zeros)");
+    VERIF(airc_lien_deserialiser(charge, AIRC_LIEN_TAILLE_CHARGE + 1u, &r) == false,
+          "une charge LIEN plus longue est refusee : la version, pas la "
+          "longueur, porte l'evolution de ce format");
+    VERIF(airc_lien_deserialiser(NULL, AIRC_LIEN_TAILLE_CHARGE, &r) == false,
+          "charge nulle refusee");
+
+    const uint8_t version_juste = charge[0];
+    charge[0] = (uint8_t)(version_juste + 1u);
+    VERIF(airc_lien_deserialiser(charge, AIRC_LIEN_TAILLE_CHARGE, &r) == false,
+          "⚠️ une version de charge INCONNUE est refusee, pas lue « au mieux » "
+          "— sinon le PC publierait un RSSI credible et faux");
+    charge[0] = 0u;
+    VERIF(airc_lien_deserialiser(charge, AIRC_LIEN_TAILLE_CHARGE, &r) == false,
+          "version 0 refusee");
+    charge[0] = version_juste;
+
+    /* --- 5. le chemin complet : station -> fil -> analyseur PC ------------- */
+    /* La charge LIEN reste LIBRE pour le decodeur generique (EX-01) : un outil
+       qui ne la connait pas doit traverser la trame sans erreur. Celui qui la
+       connait recupere la charge brute et appelle le deserialiseur — c'est
+       exactement ce que fait `pc/protocole.py`. */
+    VERIF(airc_taille_charge_attendue(AIRC_T_LIEN) == 0,
+          "LIEN : charge libre pour le decodeur generique");
+
+    uint8_t trame[AIRC_TRAME_MAX];
+    int taille = airc_encoder((uint8_t)AIRC_T_LIEN, 65001u, charge,
+                              (uint8_t)AIRC_LIEN_TAILLE_CHARGE,
+                              trame, sizeof trame);
+    VERIF(taille == (int)(AIRC_ENTETE_TAILLE + AIRC_LIEN_TAILLE_CHARGE
+                          + AIRC_CRC_TAILLE),
+          "la trame LIEN complete fait 114 octets sur le fil");
+
+    AircAnalyseur a;
+    airc_analyseur_init(&a);
+    CollecteLien c;
+    memset(&c, 0, sizeof c);
+    airc_analyseur_alimenter(&a, trame, (size_t)taille, collecter_lien, &c);
+
+    VERIF(c.nb == 1 && c.type == (uint8_t)AIRC_T_LIEN,
+          "la trame LIEN traverse l'analyseur");
+    VERIF(c.resultat == AIRC_TYPE_INCONNU,
+          "⚠️ EX-01 : le decodeur generique la rend en TYPE_INCONNU, ce qui "
+          "n'est pas une erreur — la charge brute est conservee");
+    VERIF(c.longueur == (uint8_t)AIRC_LIEN_TAILLE_CHARGE
+          && memcmp(c.charge, charge, AIRC_LIEN_TAILLE_CHARGE) == 0,
+          "la charge ressort du fil octet pour octet");
+
+    AircLienEtat bout;
+    memset(&bout, 0xEE, sizeof bout);
+    VERIF(airc_lien_deserialiser(c.charge, c.longueur, &bout)
+          && bout.rssi_ddbm == AIRC_LIEN_RSSI_INDISPONIBLE
+          && bout.cumul_pont_erreurs_encodage == 1018u
+          && bout.t_reception_us == 0x0123456789ABCDEFull,
+          "⚠️ la chaine station -> fil -> lecteur se ferme avec UN SEUL code : "
+          "c'est tout l'objet du deplacement dans le noyau commun");
+}
+
+
+/* ===========================================================================
  *  Estimateur d'etat — CDC EX-16
  *
  *  C'est du code critique : il tournera a bord en phase C, dans une boucle a
@@ -1009,9 +1274,11 @@ int main(void)
     test_robustesse_decodeur();
     test_analyseur();
     test_plausibilite();
+    test_fix_porte_position();
     test_registre();
     test_tailles();
     test_charges_radio();
+    test_trame_lien();
     test_estimateur();
 
     printf("\n=========================================\n");

@@ -336,7 +336,24 @@ def analyser_cfg(texte: str,
 
 
 def texte_canonique(texte: str) -> str:
-    """Rend la forme canonique d'un `.cfg`, celle que protege le CRC32.
+    """Forme canonique d'un `.cfg`.
+
+    ⚠️⚠️ CE N'EST PLUS CE QUE PROTEGE LE CRC32 — corrige le 1er septembre 2026.
+    Cette fonction a longtemps porte l'empreinte, et sa docstring disait
+    « convention a respecter a l'identique cote carte ». La carte ne l'a jamais
+    respectee : `firmware/vehicule/src/config.h:37-47` scelle **tous les octets
+    du fichier** moins la seule ligne `crc32`, commentaires et lignes vides
+    compris. Les deux definitions se declaraient normatives, aucune n'avait lu
+    l'autre, et le resultat etait un firmware qui refusait d'armer sur une
+    carte pourtant fraichement signee (`blocage` bit C03, CRC_FAUX) :
+    l'outil PC ecrivait 1 913 203 061 la ou la carte calculait 384 506 526.
+
+    Le sceau est desormais `texte_scelle()` ci-dessous, fidele a la carte.
+    Cette fonction-ci reste disponible pour comparer deux fichiers AU SENS
+    (deux `.cfg` qui ne different que par leurs commentaires ont la meme forme
+    canonique), mais elle ne scelle plus rien.
+
+    Convention :
 
     Convention (a respecter a l'identique cote carte) :
       - commentaires, lignes vides et espaces superflus sont RETIRES ;
@@ -389,13 +406,70 @@ def crc32(donnees: bytes) -> int:
     return int(protocole.lib.airc_crc32(tampon, len(donnees)))
 
 
+def _est_ligne_crc(ligne: str, section: str | None) -> bool:
+    """Vrai pour LA seule ligne que le sceau exclut : `crc32` dans [integrite].
+
+    Meme regle que la carte : `config.cpp` lie le descripteur `crc32` a la
+    section `SV_INTEGRITE` et pose `inclure_dans_crc = false` sur cette
+    ligne-la, et sur elle seule. L'en-tete `[integrite]`, lui, RESTE dans le
+    sceau — contrairement a `texte_canonique`, qui excluait la section entiere.
+    """
+    nette = ligne.split("#", 1)[0].strip()
+    return (section == "integrite" and "=" in nette
+            and nette.split("=", 1)[0].strip() == "crc32")
+
+
+def texte_scelle(texte: str) -> str:
+    """Ce que le CRC32 protege reellement — LA definition, celle de la carte.
+
+    `firmware/vehicule/src/config.h:37-47`, mot pour mot : « Le CRC32
+    (IEEE 802.3, `airc_crc32`) porte sur TOUS les octets du fichier, [sauf la
+    ligne] `crc32` dans la section `[integrite]`, TERMINATEUR DE LIGNE COMPRIS.
+    [...] commentaires, espaces et lignes vides inclus. Une reindentation
+    change donc le CRC : c'est voulu, le CRC est une empreinte du FICHIER, pas
+    des valeurs. »
+
+    ⚠️ POURQUOI C'EST CETTE DEFINITION QUI GAGNE, et pas la forme canonique.
+    Trois raisons, dans l'ordre :
+      1. la carte est le cote contraint — elle calcule le sceau en UN passage,
+         au fil de la lecture, avec un tampon fixe et zero allocation ;
+      2. c'est le cote couvert par des tests (`test_config.cpp`, 376
+         verifications) et par du silicium ;
+      3. pour ENF-307 — detecter une carte SD corrompue par les vibrations —
+         une empreinte du FICHIER est strictement plus forte qu'une empreinte
+         des VALEURS : un commentaire corrompu est une carte corrompue.
+
+    Le prix, assume : rouvrir le fichier pour corriger une faute de frappe dans
+    un commentaire casse le sceau. En pratique il ne se paie jamais, parce que
+    `preparer-sd.sh` resigne a chaque copie ; on edite `config/vehicule-A.cfg`
+    dans le depot, jamais le fichier de la carte.
+    """
+    sortie: list[str] = []
+    section: str | None = None
+    for ligne in texte.splitlines(keepends=True):
+        nette = ligne.split("#", 1)[0].strip()
+        if nette.startswith("[") and nette.endswith("]"):
+            section = nette[1:-1].strip()
+            sortie.append(ligne)      # l'EN-TETE reste dans le sceau
+            continue
+        if _est_ligne_crc(ligne, section):
+            continue                  # la seule ligne exclue
+        sortie.append(ligne)
+    return "".join(sortie)
+
+
 def empreinte_cfg(texte: str) -> int:
-    """Empreinte CRC32 d'un `.cfg`, sur sa forme canonique.
+    """Empreinte CRC32 d'un `.cfg` — identique a celle que calcule la carte.
 
     C'est cette valeur qui va dans `crc_terrain` de l'en-tete de run (EF-905)
     et qui garantit que deux runs compares partagent la meme geometrie.
+
+    ⚠️ Elle doit donc etre calculee EXACTEMENT comme la carte le fait, sans
+    quoi le `crc_terrain` d'un run produit a bord ne serait jamais comparable a
+    celui qu'un outil PC recalcule sur le meme fichier — deux nombres qui
+    designent la meme chose et ne se ressemblent pas.
     """
-    return crc32(texte_canonique(texte).encode("utf-8"))
+    return crc32(texte_scelle(texte).encode("utf-8"))
 
 
 def signer_cfg(texte: str) -> str:
@@ -403,8 +477,15 @@ def signer_cfg(texte: str) -> str:
 
     Ajoute la section si elle manque. C'est l'operation a faire apres toute
     edition manuelle du fichier — sans quoi le chargement refusera.
+
+    ⚠️ L'ORDRE DES OPERATIONS EST LE POINT DELICAT, et c'est lui qui etait faux.
+    Le sceau porte sur le fichier **tel qu'il sera ecrit**, moins sa seule
+    ligne `crc32`. On ne peut donc PAS empreindre le texte d'entree : ajouter
+    un en-tete `[integrite]` a un fichier qui n'en avait pas ajoute des octets
+    que la carte, elle, fera entrer dans son calcul. On construit donc d'abord
+    le fichier final avec la ligne de CRC a sa place definitive, on scelle tout
+    sauf cette ligne, et on l'ecrit ensuite.
     """
-    empreinte = empreinte_cfg(texte)
     lignes = texte.splitlines()
     section: str | None = None
     debut_integrite: int | None = None
@@ -420,16 +501,27 @@ def signer_cfg(texte: str) -> str:
             elif debut_integrite is not None and fin_integrite == len(lignes):
                 fin_integrite = i
             continue
-        if (section == "integrite" and "=" in nette
-                and nette.split("=", 1)[0].strip() == "crc32"):
+        if _est_ligne_crc(ligne_brute, section):
             index_crc = i
 
+    # 1. placer la ligne de CRC a sa position DEFINITIVE dans le fichier final.
     if index_crc is not None:
-        lignes[index_crc] = f"crc32 = {empreinte}"
+        i_crc = index_crc
     elif debut_integrite is not None:
-        lignes.insert(fin_integrite, f"crc32 = {empreinte}")
+        lignes.insert(fin_integrite, "")
+        i_crc = fin_integrite
     else:
-        lignes += ["", "[integrite]", f"crc32 = {empreinte}"]
+        lignes += ["", "[integrite]", ""]
+        i_crc = len(lignes) - 1
+
+    # 2. sceller le fichier final PRIVE de cette seule ligne. Chaque ligne
+    #    restante garde son terminateur : c'est exactement ce que la carte
+    #    verse dans son registre CRC.
+    sans_crc = lignes[:i_crc] + lignes[i_crc + 1:]
+    empreinte = crc32(("\n".join(sans_crc) + "\n").encode("utf-8"))
+
+    # 3. et seulement maintenant, ecrire le sceau.
+    lignes[i_crc] = f"crc32 = {empreinte}"
     return "\n".join(lignes) + "\n"
 
 
@@ -2249,10 +2341,51 @@ if __name__ == "__main__":
     _, anomalies = analyser_cfg(_cfg_essai() + "\n[couloir]\nlargeurr = 12\n")
     assert any(a.code == "cle_inconnue" for a in anomalies), anomalies
 
-    # Le CRC ignore commentaires et mise en forme, pas les valeurs.
-    assert empreinte_cfg(texte) == empreinte_cfg(
-        texte.replace("[identite]", "# un commentaire ajoute\n[identite]"))
+    # ---- LE SCEAU EST UNE EMPREINTE DU FICHIER, PAS DES VALEURS -----------
+    # ⚠️ Cette assertion affirmait l'inverse jusqu'au 1er septembre 2026 :
+    # « le CRC ignore commentaires et mise en forme ». C'etait la convention de
+    # `texte_canonique`, et la carte ne l'a jamais implementee. La carte scelle
+    # TOUS les octets du fichier (`config.h:37-47`), donc un commentaire ajoute
+    # CHANGE le sceau. C'est le contrat, et il est desormais teste dans le bon
+    # sens — un banc qui affirme la convention perdante est pire qu'absent :
+    # il certifie la divergence.
+    avec_commentaire = texte.replace("[identite]",
+                                     "# un commentaire ajoute\n[identite]")
+    assert empreinte_cfg(texte) != empreinte_cfg(avec_commentaire), (
+        "le sceau doit couvrir les commentaires — cf. config.h:37-47")
     assert empreinte_cfg(texte) != empreinte_cfg(altere)
+
+    # Et un fichier resigne apres l'ajout du commentaire se recharge, lui.
+    assert charger_texte(signer_cfg(avec_commentaire),
+                         lire_annexes=False).protege
+
+    # `texte_canonique` garde, elle, l'ancienne propriete — c'est ce qui en
+    # fait encore un outil de comparaison AU SENS, mais elle ne scelle plus.
+    assert texte_canonique(texte) == texte_canonique(avec_commentaire)
+    assert texte_canonique(texte) != texte_canonique(altere)
+
+    # ⚠️ LE BANC QUI MANQUAIT, ET DONT L'ABSENCE A COUTE LE PREMIER ARMEMENT :
+    # verifier que l'empreinte PC est bien celle de la CARTE, en recalculant
+    # la definition de `config.h` a la main plutot qu'en rappelant la fonction
+    # qu'on teste. Deux implementations qui s'accordent, pas une qui se cite.
+    def _sceau_a_la_lettre_de_config_h(t: str) -> int:
+        octets = bytearray()
+        sect = None
+        for ligne in t.encode("utf-8").splitlines(keepends=True):
+            nue = ligne.split(b"#", 1)[0].strip()
+            if nue.startswith(b"[") and nue.endswith(b"]"):
+                sect = nue[1:-1].strip()
+                octets += ligne
+                continue
+            if (sect == b"integrite" and b"=" in nue
+                    and nue.split(b"=", 1)[0].strip() == b"crc32"):
+                continue
+            octets += ligne
+        return crc32(bytes(octets))
+
+    for echantillon in (texte, signer_cfg(avec_commentaire)):
+        assert empreinte_cfg(echantillon) == _sceau_a_la_lettre_de_config_h(
+            echantillon), "l'empreinte PC a redivergé de celle de la carte"
 
     # ---- franchissement de ligne (EF-906) ---------------------------------
     # Ligne est-ouest a 45,000000 N ; vehicule plein nord a 100 m/s.

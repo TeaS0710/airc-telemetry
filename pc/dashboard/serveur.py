@@ -36,9 +36,19 @@ TRANSPORT
 Pas de websocket : `http.server` en HTTP/1.1 avec connexions persistantes et
 **attente longue** (`long polling`). Le client demande l'etat « plus recent que
 la version N » ; le serveur ne repond que lorsqu'il y a du neuf, ou au bout du
-delai de garde. La latence de bout en bout est donc celle de la boucle de
-lecture, pas celle d'une periode de scrutation. Le serveur mesure et publie
-cette latence (`latence_ms`) : EF-708 devient verifiable, pas affirme.
+delai de garde. Le delai d'acheminement est donc celui de la boucle de
+lecture, pas celui d'une periode de scrutation. Le serveur mesure et publie
+ce delai (`latence_ms`) : EF-708 devient verifiable, pas affirme.
+
+`latence_ms` mesure UN SEUL segment, celui que ce programme possede : de
+l'instant ou les octets sont lus sur la source a l'instant ou l'etat qui les
+contient est publie (lot d'envoi + decapsulation COBS + decodage + ingestion).
+Ce n'est NI l'age de la donnee la plus fraiche (c'est `liaison.silence_ms`, et
+il est borne par la cadence d'emission du vehicule, pas par le PC), NI le
+trajet HTTP (mesure par `pc/banc_performance.py` §5, ~0,5 ms au p50), NI le
+temps de rendu du navigateur (la page mesure son propre « AGE AFFICHAGE »).
+Voir le bloc ⚠️ de `EtatDashboard.ingerer` : confondre ces segments a deja
+produit une alerte fausse.
 
 UTILISATION
 -----------
@@ -80,6 +90,7 @@ if str(_RACINE_PC) not in sys.path:
     sys.path.insert(0, str(_RACINE_PC))
 
 import protocole as proto  # noqa: E402  (apres ajustement de sys.path)
+import cobs               # noqa: E402  (meme ajustement de sys.path)
 
 RACINE_LOGICIEL = _RACINE_PC.parent
 DOSSIER_CONFIG = RACINE_LOGICIEL / "config"
@@ -677,7 +688,14 @@ class EtatDashboard:
         # --- cloison experimentale ---
         self._exp = EtatExperimental()
 
-        self._latence_ms = 0.0
+        # --- latence de la chaine de presentation (EF-708) ---
+        # `None` tant qu'aucun lot n'a ete publie avec son instant de lecture :
+        # une latence non mesuree est INCONNUE, pas nulle. Un 0,0 initial
+        # aurait ete un chiffre parfaitement lisible et parfaitement faux —
+        # il aurait affirme « chaine instantanee » avant la premiere trame.
+        self._latence_ms: float | None = None
+        self._latence_raison: str | None = (
+            "aucun lot ingere : la latence de la chaine n'est pas encore mesuree")
 
     # -- reveil ------------------------------------------------------------
 
@@ -709,12 +727,44 @@ class EtatDashboard:
 
     def ingerer(self, trames: Sequence[tuple[dict[str, Any], int]],
                 stats: proto.Statistiques,
-                maintenant: float | None = None) -> None:
+                maintenant: float | None = None,
+                instant_lecture: float | None = None) -> None:
         """Absorbe le lot de trames rendu par `protocole.Analyseur.alimenter`.
 
         `stats` est recopie tel quel : les compteurs de l'analyseur sont la
         seule mesure honnete de la qualite du lien tant que la charge de la
         trame LIEN n'est pas figee.
+
+        `instant_lecture` est l'instant monotone auquel les octets de la PLUS
+        ANCIENNE trame encore en attente ont ete lus sur la source (voir
+        `Lecteur.run`). C'est l'origine de la latence de la chaine. Il est
+        facultatif : un appelant qui alimente des trames fabriquees (bancs,
+        auto-verification) n'a pas d'instant de lecture a declarer, et la
+        latence reste alors INCONNUE — jamais supposee nulle.
+
+        ⚠️ CE QUE `latence_ms` MESURE, ET LE PIEGE QU'IL A TENDU.
+        Jusqu'ici `latence_ms` etait recalcule dans `instantane()` comme
+        `maintenant - self._derniere_reception`, c'est-a-dire l'AGE DE LA
+        DONNEE LA PLUS FRAICHE — exactement, au caractere pres, la formule
+        deja publiee sous son vrai nom dans `_liaison()["silence_ms"]`. Une
+        meme mesure portait donc deux noms, dont un faux, et c'est le faux
+        qui etait compare au budget EF-708.
+        Consequence mesuree le 2 septembre 2026, radio etablie : le vehicule
+        emettait une rafale FROID+LIEN a 5,07 Hz (76 + 76 trames en 15 s,
+        sequences appariees), soit une arrivee toutes les 197 ms. L'age de la
+        donnee la plus fraiche vaut alors 0 juste apres une rafale et 197 ms
+        juste avant la suivante. Le dashboard a donc annonce « LATENCE
+        DASHBOARD HORS BUDGET — 198 ms contre 100 ms (EF-708) » et conseille
+        « fermer les autres onglets ; reduire la cadence d'affichage ».
+        Les 198 ms n'etaient pas une latence : c'etait la PERIODE D'EMISSION
+        DU VEHICULE, que le portable ne peut ni causer ni corriger. Reproduit
+        a l'identique par le point 22 de l'auto-verification : par le chemin
+        reel du client (attente longue), la meme chaine mesure 0 ms.
+        La latence est donc mesuree ici, a la publication, sur le seul segment
+        que ce programme possede : lecture des octets -> etat publie. Ce qui
+        s'ecoule AVANT (cadence d'emission, trajet radio) n'est pas de la
+        latence de dashboard ; ce qui reste APRES (HTTP, rendu) est mesure
+        ailleurs — voir l'en-tete du fichier.
         """
         if maintenant is None:
             maintenant = time.monotonic()
@@ -724,7 +774,38 @@ class EtatDashboard:
                 self._ingerer_une(trame, resultat, maintenant)
             self._derniere_reception = maintenant if trames else self._derniere_reception
             if trames:
+                self._mesurer_latence_chaine(instant_lecture)
                 self._marquer_change()
+
+    def _mesurer_latence_chaine(self, instant_lecture: float | None) -> None:
+        """Date la publication et en deduit la latence du segment possede.
+
+        L'instant de publication est pris ICI, apres le decodage et
+        l'ingestion du lot : la mesure englobe donc l'attente dans le lot
+        d'envoi (`periode_min_envoi_ms`), la decapsulation COBS et le decodage
+        — les trois seuls postes sur lesquels un reglage du PC agit.
+
+        Un `instant_lecture` posterieur a la publication est physiquement
+        impossible sur une horloge monotone : plutot que de le ramener a zero
+        (ce qui publierait « chaine instantanee », plausible et faux), on
+        refuse la mesure et on DIT pourquoi — CDC ENF-306.
+        """
+        if instant_lecture is None:
+            self._latence_ms = None
+            self._latence_raison = (
+                "aucun instant de lecture declare par l'appelant : trames "
+                "fabriquees (banc ou auto-verification), pas lues sur une "
+                "source — la latence de la chaine n'est pas mesurable")
+            return
+        ecart_ms = (time.monotonic() - instant_lecture) * 1000.0
+        if ecart_ms < 0.0:
+            self._latence_ms = None
+            self._latence_raison = (
+                f"instant de lecture incoherent ({-ecart_ms:.1f} ms dans le "
+                "futur) : mesure refusee plutot que ramenee a zero")
+            return
+        self._latence_ms = ecart_ms
+        self._latence_raison = None
 
     def _ingerer_une(self, trame: dict[str, Any], resultat: int,
                      maintenant: float) -> None:
@@ -1334,11 +1415,24 @@ class EtatDashboard:
                   "renseigner accel_mg_par_lsb dans les reglages ; "
                   "aucune valeur en g ne sera affichee sans lui")
 
-        if self._latence_ms > self.reglages.budget_latence_ms:
+        # CDC EF-708. La condition porte sur la latence du SEGMENT POSSEDE
+        # (lecture des octets -> etat publie), jamais sur l'age de la donnee :
+        # un vehicule qui emet a 5 Hz laisse forcement vieillir sa derniere
+        # trame jusqu'a 200 ms, et ce n'est pas un defaut du PC. Le silence de
+        # la donnee a deja ses propres alertes, correctement nommees
+        # (`liaison_muette`, `gnss_perime`) et son propre chiffre publie
+        # (`liaison.silence_ms`). Voir le bloc ⚠️ de `ingerer`.
+        # Une latence INCONNUE ne declenche rien : on n'alerte pas sur une
+        # grandeur qu'on n'a pas mesuree (elle est publiee avec sa raison).
+        if (self._latence_ms is not None
+                and self._latence_ms > self.reglages.budget_latence_ms):
             poser("latence", NIVEAU_ADVISORY, "LATENCE DASHBOARD HORS BUDGET",
-                  f"{self._latence_ms:.0f} ms contre "
+                  f"{self._latence_ms:.0f} ms entre la lecture des octets sur "
+                  f"la source et la publication de l'etat, contre "
                   f"{self.reglages.budget_latence_ms:.0f} ms (EF-708)",
-                  "fermer les autres onglets ; reduire la cadence d'affichage")
+                  "reduire periode_min_envoi_ms dans les reglages et alleger "
+                  "la charge du portable ; la cadence d'emission du vehicule "
+                  "n'entre pas dans cette mesure et n'y changerait rien")
 
         return alertes
 
@@ -1774,9 +1868,15 @@ class EtatDashboard:
         """
         maintenant = time.monotonic()
         with self._condition:
-            if self._derniere_reception is not None:
-                self._latence_ms = (maintenant - self._derniere_reception) * 1000.0
-
+            # ⚠️ RIEN NE RECALCULE `_latence_ms` ICI, ET C'EST LE CORRECTIF.
+            # Ces trois lignes valaient auparavant
+            # `_latence_ms = (maintenant - _derniere_reception) * 1000`, donc
+            # l'age de la donnee — qui depend de la cadence d'emission du
+            # vehicule et pas du PC, et qui est deja publie sous son vrai nom
+            # dans `_liaison()["silence_ms"]`. La latence est desormais datee
+            # une seule fois, la ou elle a un sens : a la publication du lot,
+            # dans `ingerer`. `instantane` est un LECTEUR de l'etat, il n'a
+            # aucune mesure a fabriquer.
             alertes = self._toutes_alertes(maintenant)
             non_acquittees = [a for a in alertes
                               if a.cle_acquittement() not in self._acquittees]
@@ -1795,8 +1895,19 @@ class EtatDashboard:
             instantane = {
                 "version": self._version,
                 "horloge_s": round(maintenant - self._debut_monotone, 2),
-                "latence_ms": round(self._latence_ms, 0)
-                if self._derniere_reception is not None else None,
+                # Latence du seul segment possede par ce programme : lecture
+                # des octets sur la source -> etat publie. `None` quand elle
+                # n'est pas mesurable, et `latence_raison` DIT alors pourquoi
+                # (ENF-306) : un tiret muet et un zero se ressemblent trop.
+                # L'age de la donnee, lui, est `liaison.silence_ms`.
+                "latence_ms": (None if self._latence_ms is None
+                               else round(self._latence_ms, 0)),
+                "latence_raison": self._latence_raison,
+                "latence_portee": (
+                    "lecture des octets sur la source -> etat publie "
+                    "(lot d'envoi + COBS + decodage + ingestion). N'inclut "
+                    "ni la cadence d'emission du vehicule, ni le trajet HTTP, "
+                    "ni le rendu du navigateur."),
                 "budget_latence_ms": self.reglages.budget_latence_ms,
                 "flux_actif": (self._derniere_reception is not None
                                and (maintenant - self._derniere_reception) * 1000.0
@@ -2050,12 +2161,23 @@ class Lecteur(threading.Thread):
     """
 
     def __init__(self, source: SourceOctets, etat: EtatDashboard,
-                 periode_min_s: float) -> None:
+                 periode_min_s: float, encadrement_cobs: bool = True) -> None:
         super().__init__(name="airc-lecteur", daemon=True)
         self.source = source
         self.etat = etat
         self.periode_min_s = periode_min_s
         self._analyseur = proto.Analyseur()
+        # ⚠️ DECAPSULATION COBS — LE MAILLON QUI MANQUAIT A TOUTE LA CHAINE.
+        # CDC IF-02 : le pont USB de la station sol encadre en COBS. Ce lecteur
+        # donnait les octets encadres directement a l'analyseur, qui rejetait
+        # donc 100 % des trames en CRC faux. Constat du 2 septembre 2026, les
+        # deux cartes alimentees et le lien radio etabli : le dashboard
+        # affichait « AUCUNE TELEMETRIE » pendant que la station sol debitait
+        # 755 octets par seconde de trames parfaitement valides sur ce port.
+        # Avec la decapsulation : 152 blocs livres, crc_faux=0, 76 FROID et
+        # 76 LIEN, tension_mv=504 conforme a ce qu'affiche la console du
+        # vehicule. Voir pc/cobs.py.
+        self._cobs = cobs.DecodeurCobs() if encadrement_cobs else None
         self._arret = threading.Event()
         self.erreur_fatale: str | None = None
 
@@ -2064,6 +2186,12 @@ class Lecteur(threading.Thread):
 
     def run(self) -> None:
         en_attente: list[tuple[dict[str, Any], int]] = []
+        # Instant de lecture des octets qui ont produit la PLUS ANCIENNE trame
+        # encore en attente : c'est l'origine de la latence de la chaine, et
+        # c'est cette trame-la qui aura le plus attendu dans le lot d'envoi.
+        # Dater le lot a son octet le plus vieux, et non a l'envoi, est ce qui
+        # rend le temps passe dans `en_attente` VISIBLE au lieu de le cacher.
+        origine_latence: float | None = None
         dernier_envoi = 0.0
         while not self._arret.is_set():
             try:
@@ -2075,11 +2203,30 @@ class Lecteur(threading.Thread):
                 journal.error("lecture impossible : %s", self.erreur_fatale)
                 return
             if octets:
-                en_attente.extend(self._analyseur.alimenter(octets))
+                # Date prise AUSSITOT le `select` revenu, avant tout decodage :
+                # decapsulation COBS et CRC comptent dans la latence, ils n'en
+                # sont pas exclus.
+                instant_lecture = time.monotonic()
+                blocs = (self._cobs.alimenter(octets) if self._cobs is not None
+                         else [octets])
+                for bloc in blocs:
+                    livrees = self._analyseur.alimenter(bloc)
+                    # ⚠️ L'ORIGINE EST CELLE DE LA PREMIERE TRAME COMPLETE DU
+                    # LOT, PAS DE LA PREMIERE LECTURE. Une lecture qui ne rend
+                    # qu'un fragment de trame ne fait naitre aucune trame : la
+                    # trame n'est recevable qu'a l'arrivee de son dernier
+                    # octet. Dater depuis le fragment gonflerait la latence du
+                    # temps de transmission de la trame elle-meme, qui
+                    # appartient au cable, pas au dashboard.
+                    if livrees and origine_latence is None:
+                        origine_latence = instant_lecture
+                    en_attente.extend(livrees)
             maintenant = time.monotonic()
             if en_attente and (maintenant - dernier_envoi) >= self.periode_min_s:
-                self.etat.ingerer(en_attente, self._analyseur.stats, maintenant)
+                self.etat.ingerer(en_attente, self._analyseur.stats, maintenant,
+                                  instant_lecture=origine_latence)
                 en_attente = []
+                origine_latence = None
                 dernier_envoi = maintenant
 
 
@@ -2818,6 +2965,116 @@ def auto_verification() -> None:
     # e) serialisable en JSON strict, comme le reste de l'instantane.
     json.dumps(vue_radio, ensure_ascii=False, allow_nan=False)
     json.dumps(vue_inconnue, ensure_ascii=False, allow_nan=False)
+
+    # --- 22. la latence publiee est celle de la CHAINE, pas l'age de la
+    #         donnee (constat du 2 septembre 2026) ------------------------
+    #
+    # ⚠️ Le defaut corrige ici : `latence_ms` etait recalcule dans
+    # `instantane()` comme `maintenant - _derniere_reception`, c'est-a-dire
+    # l'AGE de la trame la plus fraiche — la formule deja publiee sous son
+    # vrai nom dans `liaison.silence_ms`. Le vehicule emettant une rafale
+    # FROID+LIEN a 5,07 Hz (mesure reelle : 76 + 76 trames en 15 s), cet age
+    # oscille entre 0 et 197 ms selon l'instant d'observation. Le dashboard
+    # annoncait donc « LATENCE HORS BUDGET — 198 ms contre 100 » et conseillait
+    # de fermer des onglets, pour une periode d'emission radio que le portable
+    # ne cause pas et ne peut pas corriger. Une valeur fausse d'apparence
+    # juste, dans un champ nomme comme une preuve d'EF-708.
+
+    # a) la chaine REELLE, de bout en bout : Lecteur -> COBS -> analyseur ->
+    #    etat. C'est le seul cas qui prouve le cablage des deux moities du
+    #    correctif (le lecteur date la lecture, l'etat en deduit la latence).
+    class _SourceRafale(SourceOctets):
+        """Le pont USB : une rafale de blocs COBS, puis plus rien.
+
+        Deux blocs distincts, comme sur le cable mesure (34 et 115 octets,
+        une trame par bloc), pour que le chemin multi-blocs soit exerce.
+        """
+
+        def __init__(self) -> None:
+            self._reste = [cobs.encoder(_trame_entete(1))
+                           + cobs.encoder(_trame_froid(2, etat_code=4))]
+
+        def lire(self, delai_s: float) -> bytes:
+            if self._reste:
+                return self._reste.pop(0)
+            time.sleep(min(delai_s, 0.005))
+            return b""
+
+    chaine = EtatDashboard(Reglages(silence_liaison_ms=1e9))
+    lecteur_essai = Lecteur(_SourceRafale(), chaine, 0.01)
+    lecteur_essai.start()
+    try:
+        chaine.attendre(0, 2.0)          # reveille des la publication du lot
+    finally:
+        lecteur_essai.arreter()
+        lecteur_essai.join(2.0)
+    vue_chaine = chaine.instantane()
+    assert vue_chaine["systeme"]["etat_code"] == 4, \
+        "la trame FROID n'a pas traverse la chaine COBS : cas 22 sans objet"
+    assert vue_chaine["latence_ms"] is not None, \
+        "chaine reelle : la latence doit etre MESUREE, pas inconnue"
+    assert vue_chaine["latence_ms"] <= chaine.reglages.budget_latence_ms, \
+        f"latence de chaine hors budget sur un lot instantane : {vue_chaine}"
+    assert not [a for a in vue_chaine["alertes"]["liste"]
+                if a["id"] == "latence"], "alerte de latence sur une chaine saine"
+
+    # b) la MEME chaine, la donnee vieillie de 198 ms — l'ecart entre deux
+    #    rafales a 5,07 Hz. L'age remonte sous son vrai nom ; la latence, elle,
+    #    ne bouge pas d'une milliseconde et n'alerte pas.
+    with chaine._condition:
+        chaine._derniere_reception -= 0.198
+    vue_agee = chaine.instantane()
+    assert vue_agee["liaison"]["silence_ms"] >= 197, vue_agee["liaison"]
+    assert vue_agee["latence_ms"] == vue_chaine["latence_ms"], (
+        "l'age de la donnee a de nouveau contamine la latence : c'est "
+        "exactement le defaut du 2 septembre 2026")
+    assert not [a for a in vue_agee["alertes"]["liste"] if a["id"] == "latence"], (
+        "« LATENCE HORS BUDGET » levee sur la cadence d'emission du vehicule")
+
+    # c) le correctif ne desarme pas l'alerte, il la rebranche : une chaine
+    #    reellement lente (500 ms entre lecture et publication) est denoncee,
+    #    et l'action proposee nomme le vrai levier.
+    lente = EtatDashboard(Reglages(silence_liaison_ms=1e9))
+    dix_neuvieme = proto.Analyseur()
+    lente.ingerer(dix_neuvieme.alimenter(_trame_entete(1)), dix_neuvieme.stats,
+                  instant_lecture=time.monotonic() - 0.5)
+    vue_lente = lente.instantane()
+    assert vue_lente["latence_ms"] >= 500.0, vue_lente["latence_ms"]
+    alerte_lente = [a for a in vue_lente["alertes"]["liste"]
+                    if a["id"] == "latence"]
+    assert alerte_lente, "une chaine a 500 ms ne declenche plus rien"
+    assert "periode_min_envoi_ms" in alerte_lente[0]["action"], \
+        "l'action doit nommer un levier qui agit vraiment sur cette mesure"
+
+    # d) trames fabriquees, sans instant de lecture declare : la latence est
+    #    INCONNUE et le DIT. Surtout pas 0, qui affirmerait une chaine
+    #    instantanee sur une mesure qui n'a jamais eu lieu.
+    fabriquee = EtatDashboard(Reglages(silence_liaison_ms=1e9))
+    vingtieme = proto.Analyseur()
+    fabriquee.ingerer(vingtieme.alimenter(_trame_entete(1)), vingtieme.stats)
+    vue_fabriquee = fabriquee.instantane()
+    assert vue_fabriquee["latence_ms"] is None, (
+        "une latence jamais mesuree a ete publiee comme un chiffre")
+    assert vue_fabriquee["latence_raison"], \
+        "une absence sans raison est un tiret muet (ENF-306)"
+    assert not [a for a in vue_fabriquee["alertes"]["liste"]
+                if a["id"] == "latence"], \
+        "alerte levee sur une latence non mesuree"
+
+    # e) un instant de lecture dans le futur est REFUSE, pas ramene a zero.
+    futur = EtatDashboard(Reglages(silence_liaison_ms=1e9))
+    vingt_et_unieme = proto.Analyseur()
+    futur.ingerer(vingt_et_unieme.alimenter(_trame_entete(1)),
+                  vingt_et_unieme.stats,
+                  instant_lecture=time.monotonic() + 10.0)
+    vue_futur = futur.instantane()
+    assert vue_futur["latence_ms"] is None, \
+        "un instant de lecture incoherent a produit une latence"
+    assert "futur" in vue_futur["latence_raison"], vue_futur["latence_raison"]
+
+    # f) serialisable en JSON strict, comme le reste de l'instantane.
+    json.dumps(vue_agee, ensure_ascii=False, allow_nan=False)
+    json.dumps(vue_fabriquee, ensure_ascii=False, allow_nan=False)
 
 
 # ---------------------------------------------------------------------------

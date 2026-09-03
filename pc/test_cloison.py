@@ -751,7 +751,11 @@ _MOTS_EXPERIMENTAUX_C = re.compile(
 def test_firmware_ne_consomme_pas_experimental() -> None:
     """CDC EF-951 cote firmware : aucune ligne de `firmware/vehicule` ou
     `firmware/sol` (le code qui TOURNE reellement sur les cartes) ne doit
-    mentionner un symbole experimental. Seul `firmware/commun` a le droit de
+    mentionner un symbole experimental.
+
+    PORTEE, explicitement : les sources embarquees, `tests/` EXCLU. Un banc de
+    test ne part sur aucune carte, et il a au contraire besoin de nommer les
+    symboles experimentaux pour verifier qu'ils sont bien ecartes. Seul `firmware/commun` a le droit de
     LES DEFINIR (registre, types de trame) — personne n'a le droit de les
     CONSOMMER."""
     trouvailles: list[str] = []
@@ -763,6 +767,19 @@ def test_firmware_ne_consomme_pas_experimental() -> None:
                 continue
             if ".pio" in chemin.parts or "libdeps" in chemin.parts:
                 continue     # bibliotheques tierces, build — pas notre code
+            if "tests" in chemin.parts:
+                # ⚠️ LA PORTEE MANQUANTE, ET ELLE RENDAIT CE BANC ROUGE A TORT.
+                # La docstring dit « le code qui TOURNE reellement sur les
+                # cartes » ; le balayage, lui, prenait `tests/` avec le reste.
+                # Il accusait `firmware/vehicule/tests/test_tampon.cpp:960` —
+                # une ligne qui EXCLUT les sources experimentales
+                # (`if ((d.drapeaux & AIRC_SRC_F_EXPERIMENTAL) != 0u)
+                # { continue; }`), c'est-a-dire qui fait exactement ce
+                # qu'EF-951 demande. Un banc de cloisonnement qui signale la
+                # cloison elle-meme est une valeur fausse d'apparence juste :
+                # il pousse a supprimer la protection pour faire taire le test.
+                # Un banc n'est pas embarque : il ne tourne sur aucune carte.
+                continue
             if chemin.suffix not in (".c", ".cpp", ".h", ".hpp", ".ino"):
                 continue
             texte = chemin.read_text(encoding="utf-8", errors="replace")

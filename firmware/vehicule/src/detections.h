@@ -173,31 +173,38 @@ typedef struct {
  *  bit par cause : plusieurs defauts simultanes se lisent d'un coup, et
  *  l'ajout d'une cause ne casse aucun decodeur existant.
  * ========================================================================= */
-#define DET_DEF_SD_ABSENTE          0x0001u
-#define DET_DEF_SD_SATUREE          0x0002u
-#define DET_DEF_SOUS_TENSION        0x0004u
-#define DET_DEF_CAPTEUR_MUET        0x0008u
-#define DET_DEF_TAMPON_SATURE       0x0010u
-#define DET_DEF_AUTONOMIE_BASSE     0x0020u  /* CDC EF-257 */
-#define DET_DEF_AUTONOMIE_INCONNUE  0x0040u  /* estimation impossible, dite */
-#define DET_DEF_CHARGE_CPU          0x0080u  /* CDC ENF-103 : <= 30 % */
+#define DET_DEF_SD_ABSENTE AIRC_DEF_SD_ABSENTE
+#define DET_DEF_SD_SATUREE AIRC_DEF_SD_SATUREE
+#define DET_DEF_SOUS_TENSION AIRC_DEF_SOUS_TENSION
+#define DET_DEF_CAPTEUR_MUET AIRC_DEF_CAPTEUR_MUET
+#define DET_DEF_TAMPON_SATURE AIRC_DEF_TAMPON_SATURE
+#define DET_DEF_AUTONOMIE_BASSE AIRC_DEF_AUTONOMIE_BASSE  /* CDC EF-257 */
+#define DET_DEF_AUTONOMIE_INCONNUE AIRC_DEF_AUTONOMIE_INCONNUE  /* estimation impossible, dite */
+#define DET_DEF_CHARGE_CPU AIRC_DEF_CHARGE_CPU  /* CDC ENF-103 : <= 30 % */
 /* ⚠️ Leve par `principal.cpp`, PAS par la table de seuils de ce module (defaut
  * D14) : une demande de changement de mode radio n'a pas pu etre deposee. Ce
  * n'est pas une grandeur mesuree qui franchit un seuil, c'est un renoncement
  * ponctuel — il n'a donc ni hysteresis ni retour a la normale. */
-#define DET_DEF_DEMANDE_MODE_PERDUE 0x0100u
+#define DET_DEF_DEMANDE_MODE_PERDUE AIRC_DEF_DEMANDE_MODE_PERDUE
 /* ⚠️ Leve par `principal.cpp` egalement (defaut D2) : le mode radio courant
  * DEMANDE au canal plus de temps d'antenne que son plafond n'en accorde. Le
  * gestionnaire refusera donc des trames periodiques, et la cadence exigee par
  * EF-302 ne sera pas tenue — alors meme que l'occupation MESUREE, elle, restera
  * sous le plafond et paraitra saine. C'est un defaut de DIMENSIONNEMENT : il
  * est connu des l'initialisation du mode, il n'attend pas de le constater. */
-#define DET_DEF_BUDGET_RADIO        0x0200u
+#define DET_DEF_BUDGET_RADIO AIRC_DEF_BUDGET_RADIO
+/* Cadence d'acquisition effective trop basse devant celle que le capteur
+   annonce produire. Voir AIRC_DEF_CADENCE_DEGRADEE dans le noyau partage. */
+#define DET_DEF_CADENCE_DEGRADEE AIRC_DEF_CADENCE_DEGRADEE
 
 /* Nombre de causes surveillees PAR SEUIL dans ce module. Les bits leves
  * ailleurs (DET_DEF_DEMANDE_MODE_PERDUE) n'en font pas partie et ne consomment
  * pas de detecteur. */
-#define DET_NB_DEFAUTS              8u
+/* ⚠️ 9 depuis le 2 septembre 2026 (ajout de CADENCE_DEGRADEE). Ce nombre
+ * dimensionne le tableau des detecteurs a hysteresis : l'oublier fait echouer
+ * la compilation, ce qui est le comportement voulu — un defaut declare mais
+ * sans detecteur serait un defaut qui ne se leve jamais. */
+#define DET_NB_DEFAUTS              9u
 
 const char *detections_nom_defaut(uint16_t bit_defaut);
 
@@ -346,6 +353,8 @@ typedef struct {
     uint8_t  seuil_sd_pct;
     uint8_t  seuil_autonomie_pct;
     uint8_t  seuil_charge_cpu_pct;
+    /* Plancher, en pour mille, de la cadence d'acquisition effective. */
+    uint16_t seuil_cadence_pm;
 } DetectionsReglages;
 
 /* Valeurs par defaut, tirees de config/vehicule-A.cfg et de robustesse.md.
@@ -385,6 +394,25 @@ typedef struct {
     bool     sd_presente;
     uint8_t  sd_remplissage_pct;
     uint8_t  tampon_remplissage_pct;
+    /* ⚠️ Vrai si un run est ouvert, donc si le journal DOIT ecouler le tampon.
+       Sans cette information, « tampon sature » se declenche au stand sur un
+       anneau de pre-declenchement qui fait exactement son travail — voir la
+       cause DET_DEF_TAMPON_SATURE. */
+    bool     run_ouvert;
+    /* ⚠️ Vrai si une batterie est PHYSIQUEMENT presente (registre d'etat de
+       l'AXP2101). Sans elle, l'autonomie n'est pas « inconnue » : elle est
+       SANS OBJET — et les deux ne se signalent pas pareil. */
+    bool     batterie_presente;
+    /* Vrai quand une batterie est PRESENTE mais que sa tension lue est hors de
+       toute plage physique : le capteur d'energie repond n'importe quoi. C'est
+       un defaut de CAPTEUR, pas une batterie faible — voir principal.cpp. */
+    bool     mesure_energie_absurde;
+    /* Rapport, en pour mille, entre la cadence d'acquisition EFFECTIVEMENT
+       obtenue et celle que le capteur annonce. 1000 = rien ne se perd.
+       Vaut 0 tant que la mesure n'a pas eu le temps de s'etablir : la
+       condition de defaut doit donc exiger une valeur non nulle, faute de quoi
+       elle se declencherait a chaud a chaque demarrage. */
+    uint16_t cadence_effective_pm;
     uint8_t  charge_cpu_pct;
     uint16_t tension_mv;
     bool     tension_valide;

@@ -231,6 +231,9 @@ typedef struct {
     bool     maj_evt;
     uint8_t  evt_type;
     uint8_t  evt_gravite;
+    /* Cause du defaut (masque AIRC_DEF_*), portee par `valeur_a`. Sans elle
+       la station ne peut afficher que « DEFAUT SYS », pour huit causes. */
+    int32_t  evt_valeur_a;
 
     bool     maj_entete;
     uint16_t version_format;
@@ -365,6 +368,7 @@ static void sur_trame_radio(const AircTrame *trame, AircResultat resultat,
             ctx->maj_evt     = true;
             ctx->evt_type    = trame->u.evenement.type;
             ctx->evt_gravite = trame->u.evenement.gravite;
+            ctx->evt_valeur_a = trame->u.evenement.valeur_a;
             if (trame->u.evenement.type == AIRC_EVT_ENDORMISSEMENT) {
                 /* CDC EF-255 : le vehicule PREVIENT avant de dormir. Le
                    silence qui suit n'est pas une panne. */
@@ -502,6 +506,7 @@ static void publier_etat(const CtxPaquet *ctx, const AircMesureRadio *mesure,
         e->evt_connu   = true;
         e->evt_type    = ctx->evt_type;
         e->evt_gravite = ctx->evt_gravite;
+        e->evt_valeur_a = ctx->evt_valeur_a;
         e->t_evt_us    = t_us;
     }
     if (ctx->maj_entete) {
